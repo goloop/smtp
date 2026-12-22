@@ -51,3 +51,5 @@ the peer via the policy. Do not retry the same host without the policy.
 A DNSSEC error disqualifies the destination before dialing. When secure
 records exist but all associations are unsupported, leave DANE unset and
 set RequireTLS. Never set DANE for password relay connections.
+
+When the SMTP reverse-path is empty, Deliver requests NOTIFY=NEVER if the peer advertises DSN (RFC 3461, RFC 3834). Regular submissions do not set this option.

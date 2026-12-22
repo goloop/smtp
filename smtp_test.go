@@ -308,3 +308,34 @@ func TestDANE(t *testing.T) {
 		}
 	}
 }
+
+func TestNullSenderDSN(t *testing.T) {
+	for _, tc := range []struct{ from, cap, suffix string }{
+		{"", "250-peer\r\n250 DSN", " NOTIFY=NEVER"},
+		{"", "250 peer", ""},
+		{"x@example.com", "250-peer\r\n250 DSN", ""},
+	} {
+		left, right := net.Pipe()
+		c := Client{Hostname: "sender.test", Timeout: time.Second, DialContext: func(context.Context, string, string) (net.Conn, error) { return left, nil }}
+		seen := make(chan string, 1)
+		go func() {
+			defer right.Close()
+			rd := bufio.NewReader(right)
+			for _, line := range []string{"220 ready", tc.cap, "250 ok"} {
+				fmt.Fprint(right, line+"\r\n")
+				got, _ := rd.ReadString('\n')
+				if line == "250 ok" {
+					seen <- got
+				}
+			}
+			fmt.Fprint(right, "550 no\r\n")
+		}()
+		result, err := c.Deliver(t.Context(), "mx.example.com:25", tc.from, "a@example.org", []byte(raw))
+		if err == nil || result.Stage != "rcpt" {
+			t.Fatal(result, err)
+		}
+		if got := <-seen; got != "RCPT TO:<a@example.org>"+tc.suffix+"\r\n" {
+			t.Fatal(got)
+		}
+	}
+}

@@ -212,7 +212,11 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 	if err = w.request("mail", sender, 250); err != nil {
 		return res, err
 	}
-	if err = w.request("rcpt", "RCPT TO:<"+to+">", 250, 251, 252); err != nil {
+	recipient := "RCPT TO:<" + to + ">"
+	if _, ok := w.caps["DSN"]; ok && from == "" {
+		recipient += " NOTIFY=NEVER"
+	}
+	if err = w.request("rcpt", recipient, 250, 251, 252); err != nil {
 		return res, err
 	}
 	if err = w.request("data", "DATA", 354); err != nil {
