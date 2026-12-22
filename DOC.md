@@ -1,0 +1,36 @@
+# smtp
+
+## Listening
+
+Create a Server with a DNS Hostname, a Recipient policy and a Data callback.
+Serve accepts a listener and drains sessions on cancellation. ServeConn owns
+one connection. Callbacks for separate connections may run concurrently.
+A transfer callback should accept only known local destinations. Check the
+envelope again with the sender and message headers at acceptance time.
+
+Submission requires TLSConfig and Authenticate. Return an opaque identity on
+success, an empty identity for failure or a temporary error for outages.
+AUTH PLAIN is only advertised after TLS. A successful STARTTLS resets the
+greeting. This version accepts DNS hosts and ASCII dot-string mailboxes.
+It supports SIZE, 8BITMIME and enhanced status codes.
+
+## Acceptance
+
+A null sender is the empty string. Return Reject with a 4xx or 5xx code for
+an explicit refusal. Other errors become temporary failures. A complete
+message is staged in TempDir (system temp by default) and removed on return.
+Data must commit all accepted recipients durably before returning nil. Limit
+disk use at the volume level as well as with MaxBytes and MaxConnections.
+Defaults allow 100 connections, 100 recipients, 25 MiB, 1000 commands and
+10 minutes for DATA. Invalid framing or overflow during DATA closes the
+session after refusal.
+
+## Delivery
+
+Pass one recipient and a complete CRLF message including its final CRLF to
+Client.Deliver. Use a guarded DialContext for DNS-selected destinations.
+TLS certificates are verified by default. Set RequireTLS for strict transport.
+The caller resolves routes and stores retries. Persist a lease before dialing
+and mark the ambiguous interval in BeforeCommit. Explicit final refusals have
+a Reply. Unknown means the peer may already have accepted the message.
+Keep that result distinct from a retryable pre-commit disconnect.

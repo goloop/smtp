@@ -1,0 +1,71 @@
+package smtp
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"time"
+)
+
+// Receive a complete, unambiguous transaction before calling application
+// code. A handler cannot accidentally persist a prefix on an invalid stream.
+func (c *session) data(parent context.Context) bool {
+	defer c.reset()
+	f, err := os.CreateTemp(c.TempDir, "smtp-*")
+	if err != nil {
+		return c.reply(452, "4.3.1 Insufficient storage")
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if !c.reply(354, "End data with <CRLF>.<CRLF>") {
+		return false
+	}
+	ctx, done := context.WithTimeout(parent, c.DataTimeout)
+	defer done()
+	_ = c.conn.SetDeadline(time.Now().Add(c.DataTimeout))
+	writer := bufio.NewWriterSize(f, 32<<10)
+	var size int64
+	for {
+		line, err := readLine(c.rd, 1001)
+		if err != nil {
+			if errors.Is(err, errLine) {
+				c.reply(554, "5.6.0 Invalid message line")
+			}
+			return false
+		}
+		if len(line) > 0 && line[0] == '.' {
+			if len(line) == 1 {
+				break
+			}
+			line = line[1:]
+		}
+		if len(line) > 998 {
+			c.reply(554, "5.6.0 Line too long")
+			return false
+		}
+		size += int64(len(line) + 2)
+		if size > c.MaxBytes {
+			c.reply(552, "5.3.4 Message too large")
+			return false
+		}
+		if _, err = writer.Write(line); err == nil {
+			_, err = writer.WriteString("\r\n")
+		}
+		if err != nil {
+			c.reply(452, "4.3.1 Insufficient storage")
+			return false
+		}
+	}
+	if err := writer.Flush(); err != nil {
+		return c.fail(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return c.fail(err)
+	}
+	if err := c.Handler.Data(ctx, c.env, f); err != nil {
+		return c.fail(err)
+	}
+	return c.reply(250, "2.0.0 Accepted")
+}

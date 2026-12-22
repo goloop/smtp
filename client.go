@@ -1,0 +1,255 @@
+package smtp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Client sends one message per connection. Supply a DialContext to restrict
+// destinations. The default offers STARTTLS when available and verifies the
+// peer certificate. A failed upgrade never falls back to cleartext.
+type Client struct {
+	Hostname                string
+	TLSConfig               *tls.Config
+	ImplicitTLS, RequireTLS bool
+	Username, Password      string
+	Timeout                 time.Duration
+	DialContext             func(context.Context, string, string) (net.Conn, error)
+	// BeforeCommit is called before sending the final DATA terminator.
+	// A queue can record the start of the ambiguous interval here.
+	BeforeCommit func(context.Context) error
+}
+
+// Result contains the last server reply, the stage, and transport details.
+// Unknown indicates that a message may already have been accepted.
+type Result struct {
+	Stage        string
+	Reply        Reply
+	TLS, Unknown bool
+}
+
+// Deliver sends raw to one recipient. An empty from requests a null return
+// path. A nil error means the peer accepted DATA. A Reply error is an explicit
+// refusal. Check Unknown before deciding whether to retry a transport error.
+func (c Client) Deliver(ctx context.Context, address, from, to string, raw []byte) (Result, error) {
+	res := Result{Stage: "connect"}
+	if !ValidDomain(c.Hostname) || !ValidAddress(to) || from != "" && !ValidAddress(from) ||
+		(c.Username == "") != (c.Password == "") || strings.ContainsAny(c.Username+c.Password, "\x00\r\n") {
+		return res, errors.New("smtp: invalid envelope or client options")
+	}
+	if err := Validate(raw); err != nil {
+		return res, err
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return res, err
+	}
+	if c.Timeout <= 0 {
+		c.Timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	defer cancel()
+	dial := c.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	conn, err := dial(ctx, "tcp", address)
+	if err != nil {
+		return res, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return res, err
+	}
+	w := &wire{conn: conn, rd: bufio.NewReaderSize(conn, 4096), res: &res}
+	upgrade := func() error {
+		res.Stage = "tls"
+		cfg := &tls.Config{}
+		if c.TLSConfig != nil {
+			cfg = c.TLSConfig.Clone()
+		}
+		if cfg.ServerName == "" {
+			cfg.ServerName = strings.TrimSuffix(host, ".")
+		}
+		if cfg.MinVersion < tls.VersionTLS12 {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		if cfg.InsecureSkipVerify && (c.RequireTLS || c.ImplicitTLS || c.Username != "") {
+			return errors.New("smtp: authenticated TLS requires certificate verification")
+		}
+		t := tls.Client(conn, cfg)
+		if err := t.HandshakeContext(ctx); err != nil {
+			return err
+		}
+		w.conn = t
+		w.rd.Reset(t)
+		res.TLS = true
+		return nil
+	}
+	if c.ImplicitTLS {
+		if err = upgrade(); err != nil {
+			return res, err
+		}
+	}
+	if err = w.request("banner", "", 220); err != nil {
+		return res, err
+	}
+	ehlo := func() error { return w.request("ehlo", "EHLO "+c.Hostname, 250) }
+	if err = ehlo(); err != nil {
+		if (res.Reply.Code != 500 && res.Reply.Code != 502 && res.Reply.Code != 504) || c.RequireTLS || c.Username != "" {
+			return res, err
+		}
+		if err = w.request("helo", "HELO "+c.Hostname, 250); err != nil {
+			return res, err
+		}
+		w.caps = nil
+	}
+	if _, ok := w.caps["STARTTLS"]; ok && !res.TLS {
+		if err = w.request("starttls", "STARTTLS", 220); err != nil {
+			return res, err
+		}
+		if w.rd.Buffered() != 0 {
+			return res, errors.New("smtp: data after STARTTLS reply")
+		}
+		if err = upgrade(); err != nil {
+			return res, err
+		}
+		if err = ehlo(); err != nil {
+			return res, err
+		}
+	}
+	if !res.TLS && (c.RequireTLS || c.Username != "") {
+		res.Stage = "tls"
+		return res, errors.New("smtp: TLS required")
+	}
+	if c.Username != "" {
+		if !strings.Contains(" "+strings.ToUpper(w.caps["AUTH"])+" ", " PLAIN ") {
+			return res, errors.New("smtp: AUTH PLAIN unavailable")
+		}
+		token := base64.StdEncoding.EncodeToString([]byte("\x00" + c.Username + "\x00" + c.Password))
+		if err = w.request("auth", "AUTH PLAIN "+token, 235); err != nil {
+			return res, err
+		}
+	}
+	sender := "MAIL FROM:<" + from + ">"
+	if _, ok := w.caps["SIZE"]; ok {
+		sender += fmt.Sprintf(" SIZE=%d", len(raw))
+	}
+	if bytes.IndexFunc(raw, func(r rune) bool { return r > 127 }) >= 0 {
+		if _, ok := w.caps["8BITMIME"]; !ok {
+			return res, errors.New("smtp: 8BITMIME required")
+		}
+		sender += " BODY=8BITMIME"
+	}
+	if err = w.request("mail", sender, 250); err != nil {
+		return res, err
+	}
+	if err = w.request("rcpt", "RCPT TO:<"+to+">", 250, 251, 252); err != nil {
+		return res, err
+	}
+	if err = w.request("data", "DATA", 354); err != nil {
+		return res, err
+	}
+	bw := bufio.NewWriterSize(w.conn, 32<<10)
+	for line := range bytes.Lines(raw) {
+		if line[0] == '.' {
+			if err = bw.WriteByte('.'); err != nil {
+				return res, err
+			}
+		}
+		if _, err = bw.Write(line); err != nil {
+			return res, err
+		}
+	}
+	if err = bw.Flush(); err != nil {
+		return res, err
+	}
+	if c.BeforeCommit != nil {
+		if err = c.BeforeCommit(ctx); err != nil {
+			return res, err
+		}
+	}
+	err = w.request("commit", ".", 250)
+	if err != nil {
+		res.Unknown = res.Reply.Code < 400 || res.Reply.Code >= 600
+		return res, err
+	}
+	// QUIT is courtesy. Never downgrade a positive final reply to a retry.
+	_ = w.conn.SetWriteDeadline(time.Now().Add(time.Second))
+	_, _ = io.WriteString(w.conn, "QUIT\r\n")
+	return res, nil
+}
+
+type wire struct {
+	conn net.Conn
+	rd   *bufio.Reader
+	res  *Result
+	caps map[string]string
+}
+
+func (w *wire) request(stage, command string, want ...int) error {
+	w.res.Stage = stage
+	w.res.Reply = Reply{}
+	if command != "" {
+		if _, err := io.WriteString(w.conn, command+"\r\n"); err != nil {
+			return err
+		}
+	}
+	if stage == "ehlo" {
+		w.caps = map[string]string{}
+	}
+	bad := errors.New("smtp: malformed reply")
+	var code int
+	for i := 0; i < 100; i++ {
+		b, err := readLine(w.rd, 2048)
+		if err != nil {
+			return err
+		}
+		if len(b) < 3 || len(b) > 3 && b[3] != ' ' && b[3] != '-' {
+			return bad
+		}
+		n, err := strconv.Atoi(string(b[:3]))
+		if err != nil || n < 200 || n >= 600 || i > 0 && n != code {
+			return bad
+		}
+		code = n
+		text := strings.TrimSpace(string(b[min(len(b), 4):]))
+		if stage == "ehlo" && i > 0 {
+			name, value, _ := strings.Cut(text, " ")
+			w.caps[strings.ToUpper(name)] = value
+		}
+		if len(b) > 3 && b[3] == '-' {
+			continue
+		}
+		status, rest, _ := strings.Cut(text, " ")
+		if len(status) >= 5 && status[1] == '.' && strings.Count(status, ".") == 2 && status[0] == b[0] {
+			w.res.Reply.Status = status
+			text = rest
+		}
+		w.res.Reply.Code = code
+		w.res.Reply.Text = text
+		for _, ok := range want {
+			if code == ok {
+				return nil
+			}
+		}
+		if code >= 400 {
+			return &w.res.Reply
+		}
+		return bad
+	}
+	return bad
+}

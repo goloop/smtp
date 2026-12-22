@@ -1,0 +1,234 @@
+package smtp
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http/httptest"
+	std "net/smtp"
+	"net/textproto"
+	"strings"
+	"testing"
+	"time"
+)
+
+const raw = "From: x@example.org\r\nTo: a@example.com\r\n\r\n..one\r\n.\r\nlast\r\n"
+
+func start(t *testing.T, s Server) string {
+	t.Helper()
+	ln, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	s.ShutdownTimeout = 200 * time.Millisecond
+	go func() { done <- s.Serve(ctx, ln) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	return ln.Addr().String()
+}
+func capture(t *testing.T, out chan Envelope) Server {
+	return Server{Hostname: "mx.example.com", TempDir: t.TempDir(), Timeout: 3 * time.Second, Handler: Handler{
+		Recipient: func(_ context.Context, _ Envelope, to string) error {
+			if to != "a@example.com" {
+				return Reject(550, "5.1.1", "Unknown mailbox")
+			}
+			return nil
+		},
+		Data: func(_ context.Context, env Envelope, r io.Reader) error {
+			data, err := io.ReadAll(r)
+			if err != nil {
+				return err
+			}
+			if string(data) != raw {
+				t.Errorf("wrong data: %q", data)
+			}
+			out <- env
+			return nil
+		},
+	}}
+}
+
+func TestTransfer(t *testing.T) {
+	out := make(chan Envelope, 2)
+	addr := start(t, capture(t, out))
+	c, err := std.Dial(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err = c.Mail(""); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Rcpt("nobody@example.org"); err == nil {
+		t.Fatal("allowed relay")
+	}
+	if err = c.Rcpt("a@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	w, err := c.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.WriteString(w, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	env := <-out
+	if env.From != "" || len(env.To) != 1 || env.To[0] != "a@example.com" || env.TLS {
+		t.Fatal(env)
+	}
+	res, err := (Client{Hostname: "mx.example.org"}).Deliver(t.Context(), addr, "x@example.org", "other@example.org", []byte(raw))
+	var denial *Reply
+	if !errors.As(err, &denial) || denial.Code != 550 || res.Reply.Status != "5.1.1" || res.Stage != "rcpt" || res.Unknown {
+		t.Fatal(res, err)
+	}
+}
+func TestSubmission(t *testing.T) {
+	srv := httptest.NewTLSServer(nil)
+	defer srv.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	for _, implicit := range []bool{true, false} {
+		t.Run(fmt.Sprint(implicit), func(t *testing.T) {
+			out := make(chan Envelope, 1)
+			s := capture(t, out)
+			s.TLSConfig = &tls.Config{Certificates: srv.TLS.Certificates}
+			s.Submission = true
+			s.ImplicitTLS = implicit
+			s.Handler.Authenticate = func(ctx context.Context, peer net.Addr, user, pass string) (string, error) {
+				if user == "a" && pass == "ok" {
+					return "account", nil
+				}
+				return "", nil
+			}
+			addr := start(t, s)
+			client := Client{Hostname: "work.example.org", TLSConfig: &tls.Config{RootCAs: pool}, ImplicitTLS: implicit, Username: "a", Password: "wrong"}
+			res, e := client.Deliver(t.Context(), addr, "x@example.org", "a@example.com", []byte(raw))
+			if e == nil || res.Reply.Code != 535 {
+				t.Fatal(res, e)
+			}
+			client.Password = "ok"
+			res, e = client.Deliver(t.Context(), addr, "x@example.org", "a@example.com", []byte(raw))
+			if e != nil || res.Stage != "commit" || !res.TLS || res.Unknown {
+				t.Fatal(res, e)
+			}
+			if env := <-out; env.Identity != "account" || !env.TLS || env.Hello != client.Hostname {
+				t.Fatal(env)
+			}
+		})
+	}
+}
+func dialog(t *testing.T, addr string, steps ...any) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	rd := textproto.NewReader(bufio.NewReader(conn))
+	for _, step := range steps {
+		switch arg := step.(type) {
+		case string:
+			if _, err = io.WriteString(conn, arg+"\r\n"); err != nil {
+				t.Fatal(err)
+			}
+		case int:
+			if _, _, err = rd.ReadResponse(arg); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+func TestStateAndLimits(t *testing.T) {
+	out := make(chan Envelope, 3)
+	s := capture(t, out)
+	s.MaxBytes = 12
+	s.MaxRecipients = 1
+	addr := start(t, s)
+	dialog(t, addr, 220, "MAIL FROM:<>", 503, "EHLO host", 250, "AUTH PLAIN", 503, "DATA", 503, "MAIL FROM:<> SIZE=200", 552, "MAIL FROM:<>", 250, "RCPT TO:<a@example.com>", 250, "RCPT TO:<b@example.org>", 452, "RSET", 250, "DATA", 503, "QUIT", 221)
+	for _, body := range []string{"part\n.", "part\rx", "12345678901", "partial"} {
+		steps := []any{220, "HELO host", 250, "MAIL FROM:<>", 250, "RCPT TO:<a@example.com>", 250, "DATA", 354, body}
+		if len(body) == 11 {
+			steps = append(steps, 552)
+		} else if body != "partial" {
+			steps = append(steps, 554)
+		}
+		dialog(t, addr, steps...)
+	}
+	if len(out) != 0 {
+		t.Fatal("handler ran for incomplete input")
+	}
+}
+func TestCommitResponse(t *testing.T) {
+	for _, code := range []int{0, 451, 550, 250} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			left, right := net.Pipe()
+			defer left.Close()
+			client := Client{Hostname: "sender.test", Timeout: time.Second, DialContext: func(context.Context, string, string) (net.Conn, error) { return left, nil }}
+			go func() {
+				defer right.Close()
+				reader := bufio.NewReader(right)
+				for _, line := range []string{"220 ready", "250 peer", "250 ok", "250 ok", "354 go"} {
+					fmt.Fprint(right, line+"\r\n")
+					_, _ = reader.ReadString('\n')
+				}
+				for {
+					line, err := reader.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if line == ".\r\n" {
+						break
+					}
+				}
+				if code > 0 {
+					fmt.Fprintf(right, "%d done\r\n", code)
+				}
+			}()
+			res, e := client.Deliver(t.Context(), "mx.example.com:25", "", "a@example.com", []byte(raw))
+			if res.Stage != "commit" || res.Unknown != (code == 0) || (e == nil) != (code == 250) {
+				t.Fatal(res, e)
+			}
+		})
+	}
+}
+func TestNoAuthWithoutTLS(t *testing.T) {
+	s := capture(t, make(chan Envelope, 1))
+	s.Submission = true
+	s.TLSConfig = &tls.Config{}
+	s.Handler.Authenticate = func(context.Context, net.Addr, string, string) (string, error) {
+		t.Error("plaintext auth")
+		return "", nil
+	}
+	dialog(t, start(t, s), 220, "EHLO client.example.com", 250, "AUTH PLAIN", 538, "MAIL FROM:<>", 530, "QUIT", 221)
+}
+func FuzzAddress(f *testing.F) {
+	for _, s := range []string{"a+tag@xn--bcher-kva.test", "..@test", "one@a\r\n", "a@d", "a..x@d"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if ValidAddress(s) {
+			if strings.Count(s, "@") != 1 || strings.ContainsAny(s, "\x00\r\n <>") {
+				t.Fatal("invalid address")
+			}
+			v, p, ok := parsePath("FROM:<"+s+">", "FROM:")
+			if !ok || p != "" || v != s {
+				t.Fatal("not round trippable")
+			}
+		}
+	})
+}
