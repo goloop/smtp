@@ -49,7 +49,7 @@ func Mailbox(address string) string {
 				return ""
 			}
 		}
-		name, err := idna.Lookup.ToASCII(host)
+		name, err := idna.Registration.ToASCII(strings.ToLower(host))
 		if err != nil {
 			return ""
 		}

@@ -21,7 +21,7 @@ func TestMailbox(t *testing.T) {
 		"A@міс то.test":          "", "ім\u200dя@example.test": "", "ім\u202eя@x.test": "",
 		"тест\u00a0@x.test": "", "user@exa\u200bmple.test": "", "tést..@x.test": "",
 		strings.Repeat("ї", 33) + "@org.test": "", "u\xf1@x.test": "", "name@\xd0.test": "",
-		"two@names@host": "", "a@xn--.test": "", "<me>@mail.test": "", "a@a.test\nMAIL": "",
+		"two@names@host": "", "a@ｅxample.org": "", "a@xn--.test": "", "<me>@mail.test": "", "a@a.test\nMAIL": "",
 	} {
 		if got := Mailbox(input); got != want || ValidUTF8Address(input) != (want != "") {
 			t.Errorf("%q -> %q, want %q", input, got, want)

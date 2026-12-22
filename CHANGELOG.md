@@ -14,3 +14,5 @@ Request NOTIFY=NEVER on a null reverse-path when DSN is available.
 
 Add SMTPUTF8 envelope and header negotiation with IDNA conversion.
 The module now requires Go 1.26.
+
+Reject invalid Unicode domain labels instead of applying compatibility mappings.
