@@ -42,3 +42,12 @@ after NOOP. Success confirms connectivity, not acceptance of a sender.
 Result.Remote records the connected peer even if the TLS negotiation fails.
 Result.TLSVersion reports the negotiated version or zero. Check for
 ErrTLSRequired to distinguish an absent STARTTLS offer from a bad certificate.
+
+### Direct MX authentication
+
+Client.DANE accepts a fresh usable DNSSEC TLSA policy for one exchange.
+The client requires STARTTLS, uses the policy name for SNI and authenticates
+the peer via the policy. Do not retry the same host without the policy.
+A DNSSEC error disqualifies the destination before dialing. When secure
+records exist but all associations are unsupported, leave DANE unset and
+set RequireTLS. Never set DANE for password relay connections.

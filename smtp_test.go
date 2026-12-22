@@ -246,3 +246,65 @@ func FuzzAddress(f *testing.F) {
 		}
 	})
 }
+
+type testDANE struct {
+	usable bool
+	name   string
+	verify func(tls.ConnectionState) error
+}
+
+func (p testDANE) Usable() bool                                 { return p.usable }
+func (p testDANE) ServerName() string                           { return p.name }
+func (p testDANE) VerifyConnection(s tls.ConnectionState) error { return p.verify(s) }
+
+func TestDANE(t *testing.T) {
+	srv := httptest.NewTLSServer(nil)
+	defer srv.Close()
+	out := make(chan Envelope, 2)
+	server := capture(t, out)
+	plain := start(t, server)
+	server.TLSConfig = &tls.Config{Certificates: srv.TLS.Certificates}
+	addr := start(t, server)
+	calls := 0
+	policy := testDANE{true, "mx.example.org", func(s tls.ConnectionState) error {
+		calls++
+		if s.ServerName != "mx.example.org" || len(s.PeerCertificates) == 0 || !srv.Certificate().Equal(s.PeerCertificates[0]) {
+			t.Fatal("incorrect peer or SNI")
+		}
+		return nil
+	}}
+	original := &tls.Config{ServerName: "before.example"}
+	c := Client{Hostname: "client.example.org", DANE: policy, TLSConfig: original}
+	if _, e := c.Probe(t.Context(), plain); !errors.Is(e, ErrTLSRequired) {
+		t.Fatal(e)
+	}
+	if r, e := c.Deliver(t.Context(), addr, "", "a@example.com", []byte(raw)); e != nil || !r.TLS || calls != 1 || len(out) != 1 {
+		t.Fatal(r, e, calls, len(out))
+	}
+	if original.InsecureSkipVerify || original.VerifyConnection != nil || original.ServerName != "before.example" {
+		t.Fatal("mutated TLS settings")
+	}
+	refused := errors.New("unrecognized peer")
+	policy.verify = func(tls.ConnectionState) error { return refused }
+	c.DANE = policy
+	if r, e := c.Deliver(t.Context(), addr, "", "a@example.com", []byte(raw)); !errors.Is(e, refused) || r.Stage != "tls" || r.Unknown || len(out) != 1 {
+		t.Fatal(r, e)
+	}
+	for _, bad := range []Client{
+		{DANE: policy, Username: "a", Password: "secret"},
+		{DANE: policy, ImplicitTLS: true},
+		{DANE: testDANE{name: "mx.example.org"}},
+		{DANE: testDANE{usable: true, name: ""}},
+		{DANE: policy, TLSConfig: &tls.Config{InsecureSkipVerify: true}},
+		{DANE: policy, TLSConfig: &tls.Config{VerifyConnection: policy.verify}},
+	} {
+		bad.Hostname = c.Hostname
+		bad.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			t.Fatal("dialed on conflicting policy")
+			return nil, nil
+		}
+		if _, e := bad.Probe(t.Context(), addr); e == nil {
+			t.Fatal(bad)
+		}
+	}
+}

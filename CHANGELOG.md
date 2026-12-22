@@ -7,3 +7,5 @@
 Client.Probe checks connectivity, TLS and authentication without sending mail.
 
 Expose the remote address, negotiated TLS version and ErrTLSRequired.
+
+Support a validated DANE policy for direct MX delivery through STARTTLS.

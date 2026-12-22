@@ -18,6 +18,14 @@ import (
 // ErrTLSRequired means that a peer did not offer a required TLS upgrade.
 var ErrTLSRequired = errors.New("smtp: TLS required")
 
+// DANEServer authenticates a single SMTP destination using an already
+// validated, usable DNSSEC TLSA policy. Never supply unvalidated records.
+type DANEServer interface {
+	ServerName() string
+	Usable() bool
+	VerifyConnection(tls.ConnectionState) error
+}
+
 // Client sends one message per connection. Supply a DialContext to restrict
 // destinations. The default offers STARTTLS when available and verifies the
 // peer certificate. A failed upgrade never falls back to cleartext.
@@ -26,8 +34,11 @@ type Client struct {
 	TLSConfig               *tls.Config
 	ImplicitTLS, RequireTLS bool
 	Username, Password      string
-	Timeout                 time.Duration
-	DialContext             func(context.Context, string, string) (net.Conn, error)
+	// DANE selects authenticated STARTTLS for direct MX delivery. It
+	// cannot be combined with password authentication or implicit TLS.
+	DANE        DANEServer
+	Timeout     time.Duration
+	DialContext func(context.Context, string, string) (net.Conn, error)
 	// BeforeCommit is called before sending the final DATA terminator.
 	// A queue can record the start of the ambiguous interval here.
 	BeforeCommit func(context.Context) error
@@ -63,6 +74,13 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 	if !ValidDomain(c.Hostname) || !probe && !ValidAddress(to) || from != "" && !ValidAddress(from) ||
 		(c.Username == "") != (c.Password == "") || strings.ContainsAny(c.Username+c.Password, "\x00\r\n") {
 		return res, errors.New("smtp: invalid envelope or client options")
+	}
+	if c.DANE != nil {
+		if !c.DANE.Usable() || !ValidDomain(c.DANE.ServerName()) || c.ImplicitTLS || c.Username != "" ||
+			c.TLSConfig != nil && (c.TLSConfig.InsecureSkipVerify || c.TLSConfig.VerifyConnection != nil || c.TLSConfig.VerifyPeerCertificate != nil) {
+			return res, errors.New("smtp: invalid DANE policy or conflicting TLS options")
+		}
+		c.RequireTLS = true
 	}
 	if !probe {
 		if err := Validate(raw); err != nil {
@@ -109,6 +127,14 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 		}
 		if cfg.InsecureSkipVerify && (c.RequireTLS || c.ImplicitTLS || c.Username != "") {
 			return errors.New("smtp: authenticated TLS requires certificate verification")
+		}
+		if c.DANE != nil {
+			// RFC 7672 requires authentication against the DNSSEC policy
+			// in place of public PKIX. VerifyConnection runs before EHLO.
+			cfg.ServerName = c.DANE.ServerName()
+			cfg.ClientSessionCache = nil
+			cfg.InsecureSkipVerify = true
+			cfg.VerifyConnection = c.DANE.VerifyConnection
 		}
 		t := tls.Client(conn, cfg)
 		if err := t.HandshakeContext(ctx); err != nil {
