@@ -5,3 +5,5 @@
 `smtp` serves and delivers RFC 5321 mail over TCP. It separates the protocol session from address policy, authentication and storage.
 
 Client.Probe checks connectivity, TLS and authentication without sending mail.
+
+Expose the remote address, negotiated TLS version and ErrTLSRequired.

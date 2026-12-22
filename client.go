@@ -15,6 +15,9 @@ import (
 	"time"
 )
 
+// ErrTLSRequired means that a peer did not offer a required TLS upgrade.
+var ErrTLSRequired = errors.New("smtp: TLS required")
+
 // Client sends one message per connection. Supply a DialContext to restrict
 // destinations. The default offers STARTTLS when available and verifies the
 // peer certificate. A failed upgrade never falls back to cleartext.
@@ -36,6 +39,10 @@ type Result struct {
 	Stage        string
 	Reply        Reply
 	TLS, Unknown bool
+	// Remote is the connected peer, including on a failed upgrade.
+	Remote net.Addr
+	// TLSVersion is zero when the handshake did not complete.
+	TLSVersion uint16
 }
 
 // Deliver sends raw to one recipient. An empty from requests a null return
@@ -80,6 +87,7 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 		return res, err
 	}
 	defer conn.Close()
+	res.Remote = conn.RemoteAddr()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	deadline, _ := ctx.Deadline()
@@ -109,6 +117,7 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 		w.conn = t
 		w.rd.Reset(t)
 		res.TLS = true
+		res.TLSVersion = t.ConnectionState().Version
 		return nil
 	}
 	if c.ImplicitTLS {
@@ -145,7 +154,7 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 	}
 	if !res.TLS && (c.RequireTLS || c.Username != "") {
 		res.Stage = "tls"
-		return res, errors.New("smtp: TLS required")
+		return res, ErrTLSRequired
 	}
 	if c.Username != "" {
 		if !strings.Contains(" "+strings.ToUpper(w.caps["AUTH"])+" ", " PLAIN ") {

@@ -38,3 +38,7 @@ Keep that result distinct from a retryable pre-commit disconnect.
 Client.Probe checks a configured relay or an operator-controlled test host.
 It uses the same transport and credentials as Deliver and ends the session
 after NOOP. Success confirms connectivity, not acceptance of a sender.
+
+Result.Remote records the connected peer even if the TLS negotiation fails.
+Result.TLSVersion reports the negotiated version or zero. Check for
+ErrTLSRequired to distinguish an absent STARTTLS offer from a bad certificate.

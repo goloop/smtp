@@ -96,6 +96,14 @@ func TestTransfer(t *testing.T) {
 		t.Fatal(res, err)
 	}
 }
+func TestMissingUpgrade(t *testing.T) {
+	addr := start(t, capture(t, make(chan Envelope, 1)))
+	c := Client{Hostname: "client.example.org", RequireTLS: true}
+	result, err := c.Probe(t.Context(), addr)
+	if !errors.Is(err, ErrTLSRequired) || result.Remote == nil || result.Remote.String() != addr || result.Stage != "tls" || result.TLS || result.TLSVersion != 0 {
+		t.Fatal(result, err)
+	}
+}
 func TestSubmission(t *testing.T) {
 	srv := httptest.NewTLSServer(nil)
 	defer srv.Close()
@@ -128,7 +136,7 @@ func TestSubmission(t *testing.T) {
 				t.Fatal(probe, err)
 			}
 			res, e = client.Deliver(t.Context(), addr, "x@example.org", "a@example.com", []byte(raw))
-			if e != nil || res.Stage != "commit" || !res.TLS || res.Unknown {
+			if e != nil || res.Stage != "commit" || !res.TLS || res.Unknown || res.Remote == nil || res.Remote.String() != addr || res.TLSVersion < tls.VersionTLS12 {
 				t.Fatal(res, e)
 			}
 			if env := <-out; env.Identity != "account" || !env.TLS || env.Hello != client.Hostname {
