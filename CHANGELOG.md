@@ -16,3 +16,5 @@ Add SMTPUTF8 envelope and header negotiation with IDNA conversion.
 The module now requires Go 1.26.
 
 Reject invalid Unicode domain labels instead of applying compatibility mappings.
+
+Expose Err8BitMIMERequired before MAIL for eight-bit messages on a seven-bit route.

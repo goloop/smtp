@@ -75,3 +75,9 @@ STARTTLS. ErrSMTPUTF8Required occurs before MAIL, without transmitting
 the message. Try another eligible MX or report the failure to the sender.
 See [RFC 6531](https://www.rfc-editor.org/rfc/rfc6531) and
 [RFC 6532](https://www.rfc-editor.org/rfc/rfc6532).
+
+When a message contains eight-bit content and the peer does not offer
+8BITMIME, Deliver returns Err8BitMIMERequired with stage "8bitmime".
+It sends no MAIL command. A caller may try another MX. If all reachable
+hosts lack this capability, consider delivery status 5.6.3 (RFC 6152).
+The client never rewrites signed content.

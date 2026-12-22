@@ -52,3 +52,9 @@ RequireSMTPUTF8. Result.SMTPUTF8 відображає можливості ву�
 ErrSMTPUTF8Required виникає до MAIL. Виберіть інший дозволений MX або
 повідомте відправника про помилку. Див. [RFC 6531](https://www.rfc-editor.org/rfc/rfc6531)
 і [RFC 6532](https://www.rfc-editor.org/rfc/rfc6532).
+
+Якщо вміст восьмибітний, а сервер не підтримує 8BITMIME, метод Deliver
+повертає Err8BitMIMERequired і етап "8bitmime" до команди MAIL. Можна
+спробувати інший MX. Якщо всі сервери доступні й жоден не підтримує
+8BITMIME, доречний статус 5.6.3 (RFC 6152). Клієнт не перекодовує
+підписаний вміст.

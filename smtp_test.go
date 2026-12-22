@@ -339,3 +339,25 @@ func TestNullSenderDSN(t *testing.T) {
 		}
 	}
 }
+
+func TestEightBitTransportRequired(t *testing.T) {
+	for _, offer := range []string{"250 peer", "250-peer\r\n250 SMTPUTF8"} {
+		left, right := net.Pipe()
+		c := Client{Hostname: "sender.test", Timeout: time.Second, DialContext: func(context.Context, string, string) (net.Conn, error) { return left, nil }}
+		command := make(chan string, 1)
+		go func() {
+			defer right.Close()
+			rd := bufio.NewReader(right)
+			fmt.Fprint(right, "220 peer\r\n")
+			_, _ = rd.ReadString('\n')
+			fmt.Fprint(right, offer+"\r\n")
+			got, _ := rd.ReadString('\n')
+			command <- got
+		}()
+		wire := []byte("Subject: News\r\nContent-Transfer-Encoding: 8bit\r\n\r\nВітаю\r\n")
+		res, err := c.Deliver(t.Context(), "peer.test:25", "from@sender.test", "to@peer.test", wire)
+		if !errors.Is(err, Err8BitMIMERequired) || res.Stage != "8bitmime" || res.Unknown || res.Reply.Code != 0 || <-command != "" {
+			t.Fatal(res, err)
+		}
+	}
+}

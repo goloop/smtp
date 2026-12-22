@@ -14,6 +14,10 @@ import (
 // transport required by the envelope or message. No mail was submitted.
 var ErrSMTPUTF8Required = errors.New("smtp: SMTPUTF8 required")
 
+// Err8BitMIMERequired means the next hop did not advertise 8BITMIME
+// and the message contains non-ASCII octets. No mail was submitted.
+var Err8BitMIMERequired = errors.New("smtp: 8BITMIME required")
+
 // ErrInvalidUTF8 indicates non-UTF-8 octets in a message header.
 var ErrInvalidUTF8 = errors.New("smtp: invalid UTF-8 header")
 

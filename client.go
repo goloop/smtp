@@ -204,6 +204,12 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 		res.Reply = Reply{}
 		return res, ErrSMTPUTF8Required
 	}
+	needEight := !probe && (needUTF8 || bytes.IndexFunc(raw, func(r rune) bool { return r > 127 }) >= 0)
+	if needEight && !eight {
+		res.Stage = "8bitmime"
+		res.Reply = Reply{}
+		return res, Err8BitMIMERequired
+	}
 	if c.Username != "" {
 		if !strings.Contains(" "+strings.ToUpper(w.caps["AUTH"])+" ", " PLAIN ") {
 			return res, errors.New("smtp: AUTH PLAIN unavailable")
@@ -228,10 +234,7 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 	if needUTF8 {
 		sender += " SMTPUTF8"
 	}
-	if needUTF8 || bytes.IndexFunc(raw, func(r rune) bool { return r > 127 }) >= 0 {
-		if _, ok := w.caps["8BITMIME"]; !ok {
-			return res, errors.New("smtp: 8BITMIME required")
-		}
+	if needEight {
 		sender += " BODY=8BITMIME"
 	}
 	if err = w.request("mail", sender, 250); err != nil {
