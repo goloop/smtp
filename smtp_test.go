@@ -361,3 +361,49 @@ func TestEightBitTransportRequired(t *testing.T) {
 		}
 	}
 }
+
+func TestReplyObservers(t *testing.T) {
+	server := capture(t, make(chan Envelope, 1))
+	events := make(chan string, 24)
+	server.Observe = func(command string, code int, d time.Duration) {
+		if d < 0 {
+			t.Error("negative duration")
+		}
+		events <- fmt.Sprint(command, "/", code)
+	}
+	addr := start(t, server)
+	var seen []string
+	client := Client{Hostname: "sender.example.org", Observe: func(stage string, code int, d time.Duration) {
+		if d < 0 {
+			t.Error("negative duration")
+		}
+		seen = append(seen, fmt.Sprint(stage, "/", code))
+	}}
+	if _, err := client.Deliver(t.Context(), addr, "x@example.org", "a@example.com", []byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(seen, " ") != "banner/220 ehlo/250 mail/250 rcpt/250 data/354 commit/250" {
+		t.Fatal(seen)
+	}
+	for _, want := range []string{"/220", "EHLO/250", "MAIL/250", "RCPT/250", "DATA/354", "DATA/250", "QUIT/221"} {
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatal(got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("did not observe", want)
+		}
+	}
+	seen = nil
+	if _, err := client.Deliver(t.Context(), addr, "x@example.org", "blocked@example.com", []byte(raw)); err == nil {
+		t.Fatal("unexpected delivery")
+	}
+	if strings.Join(seen, " ") != "banner/220 ehlo/250 mail/250 rcpt/550" {
+		t.Fatal(seen)
+	}
+	wire := &wire{rd: bufio.NewReader(strings.NewReader("response with a private value\r\n")), res: &Result{}, observe: client.Observe}
+	if err := wire.request("banner", "", 220); err == nil || seen[len(seen)-1] != "banner/0" {
+		t.Fatal(err, seen)
+	}
+}

@@ -46,6 +46,10 @@ type Client struct {
 	// BeforeCommit is called before sending the final DATA terminator.
 	// A queue can record the start of the ambiguous interval here.
 	BeforeCommit func(context.Context) error
+	// Observe runs synchronously for each request awaiting a reply. It gets
+	// a fixed stage name, reply code (zero without a full reply) and time.
+	// No address, authentication data or reply text is passed.
+	Observe func(stage string, code int, elapsed time.Duration)
 }
 
 // Result contains the last server reply, the stage, and transport details.
@@ -126,7 +130,7 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 	if err := conn.SetDeadline(deadline); err != nil {
 		return res, err
 	}
-	w := &wire{conn: conn, rd: bufio.NewReaderSize(conn, 4096), res: &res}
+	w := &wire{observe: c.Observe, conn: conn, rd: bufio.NewReaderSize(conn, 4096), res: &res}
 	upgrade := func() error {
 		res.Stage = "tls"
 		cfg := &tls.Config{}
@@ -281,15 +285,20 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 }
 
 type wire struct {
-	conn net.Conn
-	rd   *bufio.Reader
-	res  *Result
-	caps map[string]string
+	observe func(string, int, time.Duration)
+	conn    net.Conn
+	rd      *bufio.Reader
+	res     *Result
+	caps    map[string]string
 }
 
 func (w *wire) request(stage, command string, want ...int) error {
 	w.res.Stage = stage
 	w.res.Reply = Reply{}
+	if w.observe != nil {
+		start := time.Now()
+		defer func() { w.observe(stage, w.res.Reply.Code, time.Since(start)) }()
+	}
 	if command != "" {
 		if _, err := io.WriteString(w.conn, command+"\r\n"); err != nil {
 			return err

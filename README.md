@@ -11,6 +11,7 @@
 - **Bounded transactions** with strict line framing and temporary file staging.
 - **International mail** with optional SMTPUTF8, 8BITMIME and Unicode domain conversion.
 - **Capability checks** stop before MAIL when 8BITMIME or SMTPUTF8 is missing.
+- **Reply observers** for commands, codes and elapsed time in both directions.
 - **Delivery results** with the last stage, reply and an ambiguous commit indicator.
 
 ## Installation

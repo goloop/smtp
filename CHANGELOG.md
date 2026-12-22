@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Add a client reply observer. Classify malformed server commands separately from the previous transaction.
+
 `smtp` serves and delivers RFC 5321 mail over TCP. It separates the protocol session from address policy, authentication and storage.
 
 Client.Probe checks connectivity, TLS and authentication without sending mail.

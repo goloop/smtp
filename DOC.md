@@ -81,3 +81,17 @@ When a message contains eight-bit content and the peer does not offer
 It sends no MAIL command. A caller may try another MX. If all reachable
 hosts lack this capability, consider delivery status 5.6.3 (RFC 6152).
 The client never rewrites signed content.
+
+## Reply observers
+
+Server.Observe reports replies with uppercase command names. The initial
+greeting uses an empty name. Unknown commands use OTHER. DATA has a
+preliminary 354 reply and a final reply after storage. Count only the
+final 250 as accepted mail.
+
+Client.Observe reports the banner, ehlo, helo, starttls, auth, noop,
+mail, rcpt, data and commit stages when attempted. Code zero means the
+request failed before a complete reply. The final commit response covers
+the time following the DATA terminator. Use Result for TLS and ambiguous
+outcomes. The callbacks run inline and can overlap on separate connections.
+Keep them quick and protect shared counters.

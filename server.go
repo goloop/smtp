@@ -113,6 +113,7 @@ func (s Server) run(ctx context.Context, conn net.Conn) {
 			return
 		}
 		_ = c.conn.SetDeadline(time.Now().Add(s.Timeout))
+		c.command = "OTHER"
 		line, err := readLine(c.rd, 12288)
 		if err != nil {
 			if errors.Is(err, errLine) {
@@ -138,6 +139,7 @@ func (s Server) run(ctx context.Context, conn net.Conn) {
 			return
 		}
 	}
+	c.command = "OTHER"
 	c.reply(421, "4.7.0 Connection limit reached")
 }
 
@@ -364,6 +366,7 @@ func (c *session) auth(ctx context.Context, args string) bool {
 		if !c.reply(334, "") {
 			return false
 		}
+		c.command = "OTHER"
 		line, err := readLine(c.rd, 12288)
 		if err != nil {
 			return false
