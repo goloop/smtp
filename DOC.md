@@ -11,7 +11,7 @@ envelope again with the sender and message headers at acceptance time.
 Submission requires TLSConfig and Authenticate. Return an opaque identity on
 success, an empty identity for failure or a temporary error for outages.
 AUTH PLAIN is only advertised after TLS. A successful STARTTLS resets the
-greeting. This version accepts DNS hosts and ASCII dot-string mailboxes.
+greeting. By default the envelope uses DNS hosts and ASCII dot-string mailboxes.
 It supports SIZE, 8BITMIME and enhanced status codes.
 
 ## Acceptance
@@ -53,3 +53,25 @@ records exist but all associations are unsupported, leave DANE unset and
 set RequireTLS. Never set DANE for password relay connections.
 
 When the SMTP reverse-path is empty, Deliver requests NOTIFY=NEVER if the peer advertises DSN (RFC 3461, RFC 3834). Regular submissions do not set this option.
+
+## International mail
+
+Enable Server.SMTPUTF8 only when the complete delivery path can handle
+UTF-8 addresses, international headers and local failure notifications.
+Envelope.SMTPUTF8 reflects this transaction's MAIL parameter. Without it
+the server rejects non-ASCII senders (550 5.6.7), recipients (553 5.6.7)
+and top-level headers (554 5.6.9). A UTF-8 body alone does not require it.
+
+Mailbox preserves local part bytes and converts the domain to ASCII using
+IDNA. ValidUTF8Address accepts the same profile. ValidAddress remains ASCII.
+This profile excludes quoted local parts, literals and invisible formatting
+controls. Local parts are limited to 64 octets and paths to 254 octets
+excluding angle brackets. Apply any normalization policy at the destination.
+
+Deliver detects envelope and top-level header requirements. For MIME, the
+caller must also check headers of child entities and set RequireSMTPUTF8
+if any require it. Result.SMTPUTF8 records the peer's capability after
+STARTTLS. ErrSMTPUTF8Required occurs before MAIL, without transmitting
+the message. Try another eligible MX or report the failure to the sender.
+See [RFC 6531](https://www.rfc-editor.org/rfc/rfc6531) and
+[RFC 6532](https://www.rfc-editor.org/rfc/rfc6532).

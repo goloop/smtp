@@ -33,9 +33,11 @@ func Reject(code int, status, text string) error { return &Reply{code, status, t
 // Envelope describes one transaction. From is empty for a null reverse path.
 // Identity is the result of Authenticate, never a claim from a message header.
 type Envelope struct {
-	Remote   net.Addr
-	Hello    string
-	TLS      bool
+	Remote net.Addr
+	Hello  string
+	TLS    bool
+	// SMTPUTF8 is true only for a MAIL transaction that used the extension.
+	SMTPUTF8 bool
 	Identity string
 	From     string
 	To       []string
@@ -55,11 +57,13 @@ type Handler struct {
 // Server is immutable during Serve. Submission requires authentication over
 // TLS. A transfer listener never offers AUTH. ImplicitTLS starts inside TLS.
 type Server struct {
-	Hostname                                   string
-	Handler                                    Handler
-	TempDir                                    string
-	TLSConfig                                  *tls.Config
-	Submission, ImplicitTLS                    bool
+	Hostname                string
+	Handler                 Handler
+	TempDir                 string
+	TLSConfig               *tls.Config
+	Submission, ImplicitTLS bool
+	// SMTPUTF8 enables internationalized envelopes and header fields.
+	SMTPUTF8                                   bool
 	MaxBytes                                   int64
 	MaxRecipients, MaxConnections, MaxCommands int
 	Timeout, DataTimeout, ShutdownTimeout      time.Duration
@@ -124,18 +128,7 @@ func ValidDomain(name string) bool {
 
 // ValidAddress reports whether address is an ASCII dot-string mailbox with
 // a DNS host name. It excludes quoted local parts and address literals.
-func ValidAddress(address string) bool {
-	local, domain, ok := strings.Cut(address, "@")
-	if !ok || len(address) > 254 || len(local) == 0 || len(local) > 64 || local[0] == '.' || local[len(local)-1] == '.' || strings.Contains(local, "..") || !ValidDomain(domain) {
-		return false
-	}
-	for _, c := range local {
-		if c <= 32 || c >= 127 || strings.ContainsRune("()<>[]:;@\\,\"", c) {
-			return false
-		}
-	}
-	return true
-}
+func ValidAddress(address string) bool { return ascii(address) && Mailbox(address) != "" }
 
 var errLine = errors.New("smtp: invalid line ending or length")
 

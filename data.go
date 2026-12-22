@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"time"
+	"unicode/utf8"
 )
 
 // Receive a complete, unambiguous transaction before calling application
@@ -27,6 +28,8 @@ func (c *session) data(parent context.Context) bool {
 	_ = c.conn.SetDeadline(time.Now().Add(c.DataTimeout))
 	writer := bufio.NewWriterSize(f, 32<<10)
 	var size int64
+	header := true
+	var needsUTF8, invalid bool
 	for {
 		line, err := readLine(c.rd, 1001)
 		if err != nil {
@@ -45,6 +48,14 @@ func (c *session) data(parent context.Context) bool {
 			c.reply(554, "5.6.0 Line too long")
 			return false
 		}
+		if header {
+			if len(line) == 0 {
+				header = false
+			} else if !ascii(string(line)) {
+				needsUTF8 = true
+				invalid = invalid || !utf8.Valid(line)
+			}
+		}
 		size += int64(len(line) + 2)
 		if size > c.MaxBytes {
 			c.reply(552, "5.3.4 Message too large")
@@ -57,6 +68,12 @@ func (c *session) data(parent context.Context) bool {
 			c.reply(452, "4.3.1 Insufficient storage")
 			return false
 		}
+	}
+	if invalid {
+		return c.reply(554, "5.6.0 Invalid UTF-8 in header")
+	}
+	if needsUTF8 && !c.env.SMTPUTF8 {
+		return c.reply(554, "5.6.9 SMTPUTF8 required for message headers")
 	}
 	if err := writer.Flush(); err != nil {
 		return c.fail(err)

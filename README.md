@@ -9,6 +9,7 @@
 - **Two listener roles** for unauthenticated transfer and authenticated submission.
 - **TLS** with STARTTLS, implicit TLS and SASL PLAIN inside TLS.
 - **Bounded transactions** with strict line framing and temporary file staging.
+- **International mail** with optional SMTPUTF8, 8BITMIME and Unicode domain conversion.
 - **Delivery results** with the last stage, reply and an ambiguous commit indicator.
 
 ## Installation
@@ -21,7 +22,7 @@ go get github.com/goloop/smtp
 import "github.com/goloop/smtp"
 ```
 
-Requires Go 1.25 or newer. The package has no third-party dependencies.
+Requires Go 1.26 or newer. Domain conversion uses Go's extended networking library.
 
 ## Quick start
 

@@ -121,7 +121,11 @@ func (s Server) run(ctx context.Context, conn net.Conn) {
 			return
 		}
 		verb, args, _ := strings.Cut(string(line), " ")
-		if (len(line) > 510 && !strings.EqualFold(verb, "AUTH")) || len(verb) > 16 {
+		maxLine := 510
+		if c.SMTPUTF8 && strings.EqualFold(verb, "MAIL") {
+			maxLine += 10
+		}
+		if len(line) > maxLine && !strings.EqualFold(verb, "AUTH") || len(verb) > 16 || !ascii(verb) {
 			c.reply(500, "5.5.2 Command too long")
 			return
 		}
@@ -163,7 +167,7 @@ func (c *session) fail(err error) bool {
 	var r *Reply
 	if errors.As(err, &r) && r != nil && r.Code >= 400 && r.Code < 600 {
 		msg := strings.TrimSpace(r.Status + " " + r.Text)
-		if !strings.ContainsAny(msg, "\r\n\x00") && len(msg) <= 500 {
+		if !strings.ContainsAny(msg, "\r\n\x00") && len(msg) <= 500 && ascii(msg) {
 			return c.reply(r.Code, msg)
 		}
 	}
@@ -173,6 +177,7 @@ func (c *session) fail(err error) bool {
 func (c *session) reset() {
 	c.started = false
 	c.env.From = ""
+	c.env.SMTPUTF8 = false
 	c.env.To = nil
 }
 
@@ -189,6 +194,9 @@ func (c *session) handle(ctx, life context.Context, args string) bool {
 			return c.reply(250, c.Hostname)
 		}
 		caps := []string{c.Hostname, "SIZE " + strconv.FormatInt(c.MaxBytes, 10), "8BITMIME", "ENHANCEDSTATUSCODES"}
+		if c.SMTPUTF8 {
+			caps = append(caps, "SMTPUTF8")
+		}
 		if !c.env.TLS && c.TLSConfig != nil {
 			caps = append(caps, "STARTTLS")
 		}
@@ -220,7 +228,7 @@ func (c *session) handle(ctx, life context.Context, args string) bool {
 			return c.reply(530, "5.7.0 Authentication required")
 		}
 		from, params, ok := parsePath(args, "FROM:")
-		if !ok || from != "" && !ValidAddress(from) {
+		if !ok || !ascii(params) || from != "" && !ValidUTF8Address(from) {
 			return c.reply(501, "5.1.7 Invalid sender")
 		}
 		if params != "" && !c.extended {
@@ -234,6 +242,13 @@ func (c *session) handle(ctx, life context.Context, args string) bool {
 			}
 			seen[key] = true
 			switch key {
+			case "SMTPUTF8":
+				if !c.SMTPUTF8 {
+					return c.reply(555, "5.5.4 Unsupported parameter")
+				}
+				if p != "SMTPUTF8" {
+					return c.reply(501, "5.5.4 SMTPUTF8 takes no value")
+				}
 			case "SIZE":
 				size, err := strconv.ParseUint(value, 10, 63)
 				if err != nil {
@@ -250,8 +265,15 @@ func (c *session) handle(ctx, life context.Context, args string) bool {
 				return c.reply(555, "5.5.4 Unsupported parameter")
 			}
 		}
+		if !ascii(from) && !seen["SMTPUTF8"] {
+			return c.reply(550, "5.6.7 SMTPUTF8 required for sender")
+		}
+		if len(args) > 505 && !seen["SMTPUTF8"] {
+			return c.reply(501, "5.5.2 MAIL line too long")
+		}
 		env := c.env
-		env.From = from
+		env.SMTPUTF8 = seen["SMTPUTF8"]
+		env.From = Mailbox(from)
 		if c.Handler.Sender != nil {
 			if err := c.Handler.Sender(ctx, env); err != nil {
 				return c.fail(err)
@@ -265,11 +287,17 @@ func (c *session) handle(ctx, life context.Context, args string) bool {
 			return c.sequence()
 		}
 		to, params, ok := parsePath(args, "TO:")
-		if !ok || !ValidAddress(to) && !strings.EqualFold(to, "postmaster") {
+		if !ok || !ValidUTF8Address(to) && (!ascii(to) || !strings.EqualFold(to, "postmaster")) {
 			return c.reply(501, "5.1.3 Invalid recipient")
 		}
 		if params != "" {
 			return c.reply(555, "5.5.4 Unsupported parameter")
+		}
+		if !ascii(to) && !c.env.SMTPUTF8 {
+			return c.reply(553, "5.6.7 SMTPUTF8 required for recipient")
+		}
+		if !strings.EqualFold(to, "postmaster") {
+			to = Mailbox(to)
 		}
 		if len(c.env.To) >= c.MaxRecipients {
 			return c.reply(452, "4.5.3 Too many recipients")

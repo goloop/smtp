@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrTLSRequired means that a peer did not offer a required TLS upgrade.
@@ -34,6 +35,9 @@ type Client struct {
 	TLSConfig               *tls.Config
 	ImplicitTLS, RequireTLS bool
 	Username, Password      string
+	// RequireSMTPUTF8 also covers non-ASCII headers within a MIME tree.
+	// Envelope and top-level header checks run automatically.
+	RequireSMTPUTF8 bool
 	// DANE selects authenticated STARTTLS for direct MX delivery. It
 	// cannot be combined with password authentication or implicit TLS.
 	DANE        DANEServer
@@ -50,6 +54,8 @@ type Result struct {
 	Stage        string
 	Reply        Reply
 	TLS, Unknown bool
+	// SMTPUTF8 indicates usable SMTPUTF8 and 8BITMIME after any TLS upgrade.
+	SMTPUTF8 bool
 	// Remote is the connected peer, including on a failed upgrade.
 	Remote net.Addr
 	// TLSVersion is zero when the handshake did not complete.
@@ -71,7 +77,8 @@ func (c Client) Probe(ctx context.Context, address string) (Result, error) {
 
 func (c Client) run(ctx context.Context, address, from, to string, raw []byte, probe bool) (Result, error) {
 	res := Result{Stage: "connect"}
-	if !ValidDomain(c.Hostname) || !probe && !ValidAddress(to) || from != "" && !ValidAddress(from) ||
+	senderBox, recipientBox := Mailbox(from), Mailbox(to)
+	if !ValidDomain(c.Hostname) || !probe && recipientBox == "" || from != "" && senderBox == "" ||
 		(c.Username == "") != (c.Password == "") || strings.ContainsAny(c.Username+c.Password, "\x00\r\n") {
 		return res, errors.New("smtp: invalid envelope or client options")
 	}
@@ -82,7 +89,14 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 		}
 		c.RequireTLS = true
 	}
+	from, to = senderBox, recipientBox
+	needUTF8 := false
 	if !probe {
+		header, _, _ := bytes.Cut(raw, []byte("\r\n\r\n"))
+		if !utf8.Valid(header) {
+			return res, ErrInvalidUTF8
+		}
+		needUTF8 = c.RequireSMTPUTF8 || RequiresSMTPUTF8(from, to, raw)
 		if err := Validate(raw); err != nil {
 			return res, err
 		}
@@ -182,6 +196,14 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 		res.Stage = "tls"
 		return res, ErrTLSRequired
 	}
+	_, utf8Offered := w.caps["SMTPUTF8"]
+	_, eight := w.caps["8BITMIME"]
+	res.SMTPUTF8 = utf8Offered && eight
+	if needUTF8 && !res.SMTPUTF8 {
+		res.Stage = "smtputf8"
+		res.Reply = Reply{}
+		return res, ErrSMTPUTF8Required
+	}
 	if c.Username != "" {
 		if !strings.Contains(" "+strings.ToUpper(w.caps["AUTH"])+" ", " PLAIN ") {
 			return res, errors.New("smtp: AUTH PLAIN unavailable")
@@ -203,7 +225,10 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 	if _, ok := w.caps["SIZE"]; ok {
 		sender += fmt.Sprintf(" SIZE=%d", len(raw))
 	}
-	if bytes.IndexFunc(raw, func(r rune) bool { return r > 127 }) >= 0 {
+	if needUTF8 {
+		sender += " SMTPUTF8"
+	}
+	if needUTF8 || bytes.IndexFunc(raw, func(r rune) bool { return r > 127 }) >= 0 {
 		if _, ok := w.caps["8BITMIME"]; !ok {
 			return res, errors.New("smtp: 8BITMIME required")
 		}
