@@ -34,3 +34,7 @@ The caller resolves routes and stores retries. Persist a lease before dialing
 and mark the ambiguous interval in BeforeCommit. Explicit final refusals have
 a Reply. Unknown means the peer may already have accepted the message.
 Keep that result distinct from a retryable pre-commit disconnect.
+
+Client.Probe checks a configured relay or an operator-controlled test host.
+It uses the same transport and credentials as Deliver and ends the session
+after NOOP. Success confirms connectivity, not acceptance of a sender.

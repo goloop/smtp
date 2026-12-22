@@ -42,13 +42,25 @@ type Result struct {
 // path. A nil error means the peer accepted DATA. A Reply error is an explicit
 // refusal. Check Unknown before deciding whether to retry a transport error.
 func (c Client) Deliver(ctx context.Context, address, from, to string, raw []byte) (Result, error) {
+	return c.run(ctx, address, from, to, raw, false)
+}
+
+// Probe checks the greeting, TLS and any configured credentials. It sends
+// NOOP and QUIT without starting a mail transaction.
+func (c Client) Probe(ctx context.Context, address string) (Result, error) {
+	return c.run(ctx, address, "", "", nil, true)
+}
+
+func (c Client) run(ctx context.Context, address, from, to string, raw []byte, probe bool) (Result, error) {
 	res := Result{Stage: "connect"}
-	if !ValidDomain(c.Hostname) || !ValidAddress(to) || from != "" && !ValidAddress(from) ||
+	if !ValidDomain(c.Hostname) || !probe && !ValidAddress(to) || from != "" && !ValidAddress(from) ||
 		(c.Username == "") != (c.Password == "") || strings.ContainsAny(c.Username+c.Password, "\x00\r\n") {
 		return res, errors.New("smtp: invalid envelope or client options")
 	}
-	if err := Validate(raw); err != nil {
-		return res, err
+	if !probe {
+		if err := Validate(raw); err != nil {
+			return res, err
+		}
 	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -143,6 +155,14 @@ func (c Client) Deliver(ctx context.Context, address, from, to string, raw []byt
 		if err = w.request("auth", "AUTH PLAIN "+token, 235); err != nil {
 			return res, err
 		}
+	}
+	if probe {
+		if err = w.request("noop", "NOOP", 250); err != nil {
+			return res, err
+		}
+		_ = w.conn.SetWriteDeadline(time.Now().Add(time.Second))
+		_, _ = io.WriteString(w.conn, "QUIT\r\n")
+		return res, nil
 	}
 	sender := "MAIL FROM:<" + from + ">"
 	if _, ok := w.caps["SIZE"]; ok {

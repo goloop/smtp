@@ -120,7 +120,13 @@ func TestSubmission(t *testing.T) {
 			if e == nil || res.Reply.Code != 535 {
 				t.Fatal(res, e)
 			}
+			if _, err := client.Probe(t.Context(), addr); err == nil {
+				t.Fatal("probe authenticated with invalid password")
+			}
 			client.Password = "ok"
+			if probe, err := client.Probe(t.Context(), addr); err != nil || !probe.TLS || probe.Stage != "noop" || len(out) != 0 {
+				t.Fatal(probe, err)
+			}
 			res, e = client.Deliver(t.Context(), addr, "x@example.org", "a@example.com", []byte(raw))
 			if e != nil || res.Stage != "commit" || !res.TLS || res.Unknown {
 				t.Fatal(res, e)
