@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Update golang.org/x/net for the December 2026 IDNA security fix.
+
 - Add a client reply observer. Classify malformed server commands separately from the previous transaction.
 
 `smtp` serves and delivers RFC 5321 mail over TCP. It separates the protocol session from address policy, authentication and storage.
