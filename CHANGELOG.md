@@ -1,24 +1,21 @@
 # Changelog
 
-## [Unreleased]
+All notable changes to this project will be documented in this file.
 
-- Update golang.org/x/net for the December 2026 IDNA security fix.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-- Add a client reply observer. Classify malformed server commands separately from the previous transaction.
+## [1.0.0] - 2026-12-23
 
-`smtp` serves and delivers RFC 5321 mail over TCP. It separates the protocol session from address policy, authentication and storage.
+First release.
 
-Client.Probe checks connectivity, TLS and authentication without sending mail.
-
-Expose the remote address, negotiated TLS version and ErrTLSRequired.
-
-Support a validated DANE policy for direct MX delivery through STARTTLS.
-
-Request NOTIFY=NEVER on a null reverse-path when DSN is available.
-
-Add SMTPUTF8 envelope and header negotiation with IDNA conversion.
-The module now requires Go 1.26.
-
-Reject invalid Unicode domain labels instead of applying compatibility mappings.
-
-Expose Err8BitMIMERequired before MAIL for eight-bit messages on a seven-bit route.
+### Added
+- Server for mail transfer and authenticated submission, with STARTTLS and implicit TLS.
+- Client delivery with the last stage, reply and an ambiguous commit indicator.
+- `Client.Probe` to check connectivity, TLS and authentication without sending mail.
+- SMTPUTF8 envelope and header negotiation with IDNA conversion. Invalid Unicode domain labels are rejected.
+- `Err8BitMIMERequired` before MAIL for eight-bit messages on a seven-bit route.
+- Validated DANE policy for direct MX delivery through STARTTLS.
+- NOTIFY=NEVER on a null reverse-path when DSN is available.
+- Remote address, negotiated TLS version and `ErrTLSRequired` for reporting.
+- Reply observers for the client and the server.
