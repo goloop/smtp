@@ -142,7 +142,7 @@ func readLine(b *bufio.Reader, limit int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(line) > limit || !bytes.HasSuffix(line, []byte("\r\n")) || bytes.IndexAny(line[:len(line)-2], "\x00\r") >= 0 {
+	if len(line) > limit || !bytes.HasSuffix(line, []byte("\r\n")) || bytes.ContainsAny(line[:len(line)-2], "\x00\r") {
 		return nil, errLine
 	}
 	return line[:len(line)-2], nil
@@ -155,7 +155,7 @@ func Validate(raw []byte) error {
 	}
 	for len(raw) > 0 {
 		i := bytes.IndexByte(raw, '\n')
-		if i < 1 || i >= 1000 || raw[i-1] != '\r' || bytes.IndexAny(raw[:i-1], "\r\x00") >= 0 {
+		if i < 1 || i >= 1000 || raw[i-1] != '\r' || bytes.ContainsAny(raw[:i-1], "\r\x00") {
 			return errLine
 		}
 		raw = raw[i+1:]

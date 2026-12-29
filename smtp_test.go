@@ -551,7 +551,13 @@ func TestMailParameters(t *testing.T) {
 		{"MAIL FROM:<x@example.org> AUTH=<> AUTH=<>", 501},
 		{"MAIL FROM:<x@example.org> AUTH=u+GG@example.org", 501},
 		{"MAIL FROM:<x@example.org> AUTH=u=v@example.org", 501},
+		{"MAIL FROM:<x@example.org> AUTH=u@@example.org", 501},
+		{"MAIL FROM:<x@example.org> AUTH=a..b@example.org", 501},
+		{"MAIL FROM:<x@example.org> AUTH=u@example..org", 501},
 		{"MAIL FROM:<x@example.org> AUTH=<>", 250}, {"RSET", 250},
+		{"MAIL FROM:<x@example.org> AUTH=+3C+3E", 250}, {"RSET", 250},
+		{"MAIL FROM:<x@example.org> AUTH=+22a+20b+22@example.org", 250}, {"RSET", 250},
+		{"MAIL FROM:<x@example.org> AUTH=+22a@b+22@[IPv6:::1]", 250}, {"RSET", 250},
 		{"MAIL FROM:<x@example.org> auth=User+2Bx+40Example.org body=8bitmime", 250}, {"RSET", 250},
 		{"MAIL FROM:<x@example.org> AUTH=u+3dv@example.org", 250}, {"RSET", 250},
 		{"MAIL FROM:<x@example.org> SIZE=10 AUTH=" + strings.Repeat("x", 480) + "+40example.org", 250},
@@ -571,9 +577,20 @@ func TestRefusalReachesSender(t *testing.T) {
 	s := capture(t, make(chan Envelope, 1))
 	s.MaxBytes = 1000
 	addr := start(t, s)
-	for _, body := range []string{strings.Repeat(strings.Repeat("x", 76)+"\r\n", 8000), "bare\nline\r\n" + strings.Repeat("y\r\n", 100000)} {
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{strings.Repeat(strings.Repeat("x", 76)+"\r\n", 8000), 552},
+		{"bare\nline\r\n" + strings.Repeat("y\r\n", 100000), 554},
+	} {
 		conn, err := net.DialTimeout("tcp", addr, time.Second)
 		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep the sender writing while the server sends the refusal.
+		t.Cleanup(func() { conn.Close() })
+		if err := conn.(*net.TCPConn).SetWriteBuffer(8192); err != nil {
 			t.Fatal(err)
 		}
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
@@ -586,17 +603,15 @@ func TestRefusalReachesSender(t *testing.T) {
 				t.Fatal(step, err)
 			}
 		}
-		if _, err = io.WriteString(conn, body+".\r\n"); err != nil {
-			t.Fatal("refusal reset the connection:", err)
-		}
-		code, _, err := rd.ReadResponse(0)
-		if code != 552 && code != 554 {
-			t.Fatal(code, err)
+		// The write may fail as the server closes its end. The reply
+		// must still be readable, just as in wire.refused.
+		_, writeErr := io.WriteString(conn, tc.body+".\r\n")
+		if _, _, err = rd.ReadResponse(tc.want); err != nil {
+			t.Fatalf("want %d, read: %v, write: %v", tc.want, err, writeErr)
 		}
 		if _, err = rd.ReadLine(); !errors.Is(err, io.EOF) {
 			t.Fatal("session continued after an invalid stream:", err)
 		}
-		_ = conn.Close()
 	}
 }
 
@@ -648,6 +663,20 @@ func TestEarlyRefusal(t *testing.T) {
 func TestAuthParameterSyntax(t *testing.T) {
 	for value, want := range map[string]bool{
 		"<>": true, "u@example.org": true, "User+2Bx+40Example.org": true, "u+3dv@example.org": true,
+		"+3C+3E": true, "+3C>": true, "<+3e": true, "a.b@example.org": true,
+		"+22a+20b+22@example.org": true, "+22a@b+22@example.org": true,
+		"+22a+5C+22b+22@example.org": true, "+22+22@example.org": true,
+		"u@[192.0.2.1]": true, "u@[IPv6:2001:db8::1]": true, "u@[ipv6:::1]": true,
+		"u@[001.0.0.1]": true, "u@[IPv6:::ffff:192.0.2.1]": true,
+		"u@[1.2.3]": false, "u@[1.2.3.0001]": false, "u@[1.2.a.4]": false,
+		"u+2Btag@example.org": true, "u+C3+A9@example.org": true,
+		"u@@example.org": false, "a..b@example.org": false, "u@example..org": false,
+		".a@example.org": false, "a.@example.org": false, "a:b@example.org": false,
+		"+22a+22b@example.org": false, "+22a@example.org": false, "+22a+5C+22@example.org": false,
+		"u@-example.org": false, "u@[999.0.0.1]": false, "u@[::1]": false,
+		"u@[IPv6:bad]": false, "u@[IPv6:127.0.0.1]": false, "u@[IPv6:fe80::1%eth0]": false,
+		"u@[bad]": false, "u@[IPv6:::1": false, "u+FF@example.org": false,
+		"+22a+0Db+22@example.org": false, "+22a+09b+22@example.org": false,
 		"": false, "u+GG@example.org": false, "u=v@example.org": false, "user@example.org+4": false,
 		"user+": false, "user+20name@example.org": false, "example.org": false, "@example.org": false,
 		"user@": false, "u\x7f@example.org": false, "u+00@example.org": false, "u\u00e9@example.org": false,

@@ -14,7 +14,9 @@ AUTH PLAIN is only advertised after TLS. A successful STARTTLS resets the
 greeting. By default the envelope uses DNS hosts and ASCII dot-string mailboxes.
 It supports PIPELINING, SIZE, 8BITMIME and enhanced status codes. A source
 route in a path is accepted and ignored. A submission server parses and
-discards the AUTH parameter of MAIL (RFC 4954).
+discards the AUTH parameter of MAIL (RFC 4954). Its decoded value must be
+`<>` or a mailbox. Quoted local parts and IP address literals are valid in
+this parameter. The envelope address rules still apply to senders and recipients.
 
 The server adds no trace fields. Prepend Received in the Data callback, and
 Return-Path at final delivery.

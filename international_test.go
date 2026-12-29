@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"strings"
@@ -128,6 +129,14 @@ func FuzzMailbox(f *testing.F) {
 		local, h, _ := strings.Cut(v, "@")
 		if !ValidDomain(h) || Mailbox(v) != v || len(v) > 254 || !strings.HasPrefix(s, local+"@") {
 			t.Fatalf("%q -> %q", s, v)
+		}
+		// Every octet of a valid mailbox can be escaped in xtext.
+		var b strings.Builder
+		for i := range len(v) {
+			fmt.Fprintf(&b, "+%02X", v[i])
+		}
+		if !validAuthParam(b.String()) {
+			t.Fatalf("AUTH rejected the encoded mailbox %q", v)
 		}
 	})
 }

@@ -140,55 +140,6 @@ func (d *drainer) close() {
 	}
 }
 
-// validAuthParam checks the value of the AUTH parameter of MAIL, RFC 4954
-// section 8: "<>", or a mailbox written as xtext. In xtext every character
-// is printable ASCII, "=" does not appear and "+" starts two hexadecimal
-// digits that stand for one octet. The decoded mailbox needs a local part
-// and a domain and holds no control characters or spaces.
-func validAuthParam(value string) bool {
-	if value == "<>" {
-		return true
-	}
-	hex := func(c byte) (byte, bool) {
-		switch {
-		case c >= '0' && c <= '9':
-			return c - '0', true
-		case c >= 'A' && c <= 'F':
-			return c - 'A' + 10, true
-		case c >= 'a' && c <= 'f':
-			return c - 'a' + 10, true
-		}
-		return 0, false
-	}
-	at, n := -1, 0
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		switch {
-		case c == '+':
-			if i+2 >= len(value) {
-				return false
-			}
-			hi, ok1 := hex(value[i+1])
-			lo, ok2 := hex(value[i+2])
-			if !ok1 || !ok2 {
-				return false
-			}
-			c = hi<<4 | lo
-			i += 2
-		case c < 33 || c > 126 || c == '=':
-			return false
-		}
-		if c <= ' ' || c == 0x7f {
-			return false
-		}
-		if c == '@' {
-			at = n
-		}
-		n++
-	}
-	return at > 0 && at < n-1
-}
-
 // ServeConn handles and closes a single connection. Cancellation is immediate.
 func (s Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	s = s.defaults()

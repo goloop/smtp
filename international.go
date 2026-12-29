@@ -39,14 +39,29 @@ func Mailbox(address string) string {
 		return ""
 	}
 	local, host, ok := strings.Cut(address, "@")
-	if !ok || len(local) < 1 || len(local) > 64 || local[0] == '.' || local[len(local)-1] == '.' || strings.Contains(local, "..") {
+	if !ok || len(local) > 64 || !validDotString(local) {
 		return ""
+	}
+	host = mailboxDomain(host)
+	if host == "" || len(local)+len(host)+1 > 254 {
+		return ""
+	}
+	return local + "@" + host
+}
+
+func validDotString(local string) bool {
+	if local == "" || local[0] == '.' || local[len(local)-1] == '.' || strings.Contains(local, "..") {
+		return false
 	}
 	for _, r := range local {
 		if r == utf8.RuneError || unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || strings.ContainsRune("()<>[]:;@\\,\"", r) {
-			return ""
+			return false
 		}
 	}
+	return true
+}
+
+func mailboxDomain(host string) string {
 	if !ascii(host) || strings.Contains(strings.ToLower(host), "xn--") {
 		for _, r := range host {
 			if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
@@ -59,10 +74,10 @@ func Mailbox(address string) string {
 		}
 		host = name
 	}
-	if !ValidDomain(host) || len(local)+len(host)+1 > 254 {
+	if !ValidDomain(host) {
 		return ""
 	}
-	return local + "@" + strings.ToLower(host)
+	return strings.ToLower(host)
 }
 
 // ValidUTF8Address reports whether a mailbox fits the RFC 6531 dot-string
