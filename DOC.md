@@ -12,7 +12,17 @@ Submission requires TLSConfig and Authenticate. Return an opaque identity on
 success, an empty identity for failure or a temporary error for outages.
 AUTH PLAIN is only advertised after TLS. A successful STARTTLS resets the
 greeting. By default the envelope uses DNS hosts and ASCII dot-string mailboxes.
-It supports SIZE, 8BITMIME and enhanced status codes.
+It supports PIPELINING, SIZE, 8BITMIME and enhanced status codes. A source
+route in a path is accepted and ignored. A submission server parses and
+discards the AUTH parameter of MAIL (RFC 4954).
+
+The server adds no trace fields. Prepend Received in the Data callback, and
+Return-Path at final delivery.
+
+A passing accept failure, such as a lack of file descriptors, is retried
+with a growing pause of up to one second. On cancellation a session that
+waits for a command receives 421 4.3.2 and ends at once. A session in the
+middle of a command or a message finishes it within ShutdownTimeout.
 
 ## Acceptance
 
@@ -23,7 +33,9 @@ Data must commit all accepted recipients durably before returning nil. Limit
 disk use at the volume level as well as with MaxBytes and MaxConnections.
 Defaults allow 100 connections, 100 recipients, 25 MiB, 1000 commands and
 10 minutes for DATA. Invalid framing or overflow during DATA closes the
-session after refusal.
+session after refusal. The server first ends its own side and discards up
+to MaxBytes of input for at most 30 seconds, so the refusal reaches a peer
+that is still sending instead of a connection reset.
 
 ## Delivery
 
@@ -33,7 +45,9 @@ TLS certificates are verified by default. Set RequireTLS for strict transport.
 The caller resolves routes and stores retries. Persist a lease before dialing
 and mark the ambiguous interval in BeforeCommit. Explicit final refusals have
 a Reply. Unknown means the peer may already have accepted the message.
-Keep that result distinct from a retryable pre-commit disconnect.
+Keep that result distinct from a retryable pre-commit disconnect. When the
+peer refuses a message and closes while the body is being sent, Deliver
+returns that Reply if it can still be read, and the write error otherwise.
 
 Client.Probe checks a configured relay or an operator-controlled test host.
 It uses the same transport and credentials as Deliver and ends the session

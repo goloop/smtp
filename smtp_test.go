@@ -13,6 +13,7 @@ import (
 	std "net/smtp"
 	"net/textproto"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -405,5 +406,236 @@ func TestReplyObservers(t *testing.T) {
 	wire := &wire{rd: bufio.NewReader(strings.NewReader("response with a private value\r\n")), res: &Result{}, observe: client.Observe}
 	if err := wire.request("banner", "", 220); err == nil || seen[len(seen)-1] != "banner/0" {
 		t.Fatal(err, seen)
+	}
+}
+
+type busy struct{}
+
+func (busy) Error() string   { return "too many open files" }
+func (busy) Temporary() bool { return true }
+func (busy) Timeout() bool   { return false }
+
+type flaky struct {
+	net.Listener
+	failures atomic.Int32
+}
+
+func (f *flaky) Accept() (net.Conn, error) {
+	if f.failures.Add(-1) >= 0 {
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: busy{}}
+	}
+	return f.Listener.Accept()
+}
+
+func TestTemporaryAcceptError(t *testing.T) {
+	base, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &flaky{Listener: base}
+	ln.failures.Store(3)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- capture(t, make(chan Envelope, 1)).Serve(ctx, ln) }()
+	dialog(t, base.Addr().String(), 220, "QUIT", 221)
+	cancel()
+	if err = <-done; err != nil || ln.failures.Load() >= 0 {
+		t.Fatal(err, ln.failures.Load())
+	}
+}
+
+func TestShutdownEndsIdleSessions(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := capture(t, make(chan Envelope, 1))
+	s.ShutdownTimeout = time.Minute
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, ln) }()
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	rd := textproto.NewReader(bufio.NewReader(conn))
+	if _, _, err = rd.ReadResponse(220); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprint(conn, "EHLO client.example.org\r\n")
+	if _, _, err = rd.ReadResponse(250); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, _, err = rd.ReadResponse(421); err != nil {
+		t.Fatal("idle session was not told about the shutdown:", err)
+	}
+	select {
+	case err = <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle session delayed the shutdown")
+	}
+}
+
+func TestPipelining(t *testing.T) {
+	out := make(chan Envelope, 1)
+	addr := start(t, capture(t, out))
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	rd := textproto.NewReader(bufio.NewReader(conn))
+	if _, _, err = rd.ReadResponse(220); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprint(conn, "EHLO client.example.org\r\n")
+	_, offer, err := rd.ReadResponse(250)
+	if err != nil || !strings.Contains(offer, "\nPIPELINING\n") || !strings.HasSuffix(offer, "\nHELP") {
+		t.Fatalf("%q %v", offer, err)
+	}
+	fmt.Fprint(conn, "MAIL FROM:<x@example.org>\r\nRCPT TO:<nobody@example.org>\r\nRCPT TO:<a@example.com>\r\nDATA\r\n")
+	for _, code := range []int{250, 550, 250, 354} {
+		if _, _, err = rd.ReadResponse(code); err != nil {
+			t.Fatal(code, err)
+		}
+	}
+	fmt.Fprint(conn, strings.ReplaceAll(raw, "\r\n.", "\r\n..")+".\r\nQUIT\r\n")
+	for _, code := range []int{250, 221} {
+		if _, _, err = rd.ReadResponse(code); err != nil {
+			t.Fatal(code, err)
+		}
+	}
+	if env := <-out; env.From != "x@example.org" || len(env.To) != 1 {
+		t.Fatal(env)
+	}
+}
+
+func TestMailParameters(t *testing.T) {
+	out := make(chan Envelope, 1)
+	addr := start(t, capture(t, out))
+	dialog(t, addr, 220, "EHLO client.example.org", 250,
+		"MAIL FROM:<x@example.org> AUTH=<>", 555,
+		"MAIL FROM:<@relay.example.net,@hub.example.net:x@example.org>", 250,
+		"RCPT TO:<@mx.example.com:a@example.com>", 250,
+		"DATA", 354, strings.ReplaceAll(raw, "\r\n.", "\r\n..")+".", 250, "QUIT", 221)
+	if env := <-out; env.From != "x@example.org" || len(env.To) != 1 || env.To[0] != "a@example.com" {
+		t.Fatal(env)
+	}
+
+	srv := httptest.NewTLSServer(nil)
+	defer srv.Close()
+	s := capture(t, out)
+	s.TLSConfig = &tls.Config{Certificates: srv.TLS.Certificates}
+	s.Submission, s.ImplicitTLS = true, true
+	s.Handler.Authenticate = func(context.Context, net.Addr, string, string) (string, error) { return "account", nil }
+	conn, err := tls.Dial("tcp", start(t, s), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	rd := textproto.NewReader(bufio.NewReader(conn))
+	for _, step := range []struct {
+		send string
+		code int
+	}{
+		{"", 220}, {"EHLO client.example.org", 250}, {"AUTH PLAIN AGEAb2s=", 235},
+		{"MAIL FROM:<x@example.org> AUTH=", 501},
+		{"MAIL FROM:<x@example.org> AUTH=<> AUTH=<>", 501},
+		{"MAIL FROM:<x@example.org> SIZE=10 AUTH=" + strings.Repeat("x", 480) + "+40example.org", 250},
+		{"QUIT", 221},
+	} {
+		if step.send != "" {
+			fmt.Fprint(conn, step.send+"\r\n")
+		}
+		if _, _, err = rd.ReadResponse(step.code); err != nil {
+			t.Fatal(step.send[:min(len(step.send), 40)], err)
+		}
+	}
+}
+
+// A refusal in the middle of DATA must reach a peer that is still sending.
+func TestRefusalReachesSender(t *testing.T) {
+	s := capture(t, make(chan Envelope, 1))
+	s.MaxBytes = 1000
+	addr := start(t, s)
+	for _, body := range []string{strings.Repeat(strings.Repeat("x", 76)+"\r\n", 8000), "bare\nline\r\n" + strings.Repeat("y\r\n", 100000)} {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		rd := textproto.NewReader(bufio.NewReader(conn))
+		for _, step := range []string{"", "HELO client.example.org", "MAIL FROM:<>", "RCPT TO:<a@example.com>", "DATA"} {
+			if step != "" {
+				fmt.Fprint(conn, step+"\r\n")
+			}
+			if _, _, err = rd.ReadResponse(0); err != nil {
+				t.Fatal(step, err)
+			}
+		}
+		if _, err = io.WriteString(conn, body+".\r\n"); err != nil {
+			t.Fatal("refusal reset the connection:", err)
+		}
+		code, _, err := rd.ReadResponse(0)
+		if code != 552 && code != 554 {
+			t.Fatal(code, err)
+		}
+		if _, err = rd.ReadLine(); !errors.Is(err, io.EOF) {
+			t.Fatal("session continued after an invalid stream:", err)
+		}
+		_ = conn.Close()
+	}
+}
+
+type brokenPipe struct {
+	net.Conn
+	broken atomic.Bool
+}
+
+func (b *brokenPipe) Write(p []byte) (int, error) {
+	if b.broken.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	if string(p) == "DATA\r\n" {
+		defer b.broken.Store(true)
+	}
+	return b.Conn.Write(p)
+}
+
+func TestEarlyRefusal(t *testing.T) {
+	for _, final := range []string{"552 5.3.4 Message too large", ""} {
+		left, right := net.Pipe()
+		client := Client{Hostname: "sender.test", Timeout: 5 * time.Second, DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return &brokenPipe{Conn: left}, nil
+		}}
+		go func() {
+			defer right.Close()
+			reader := bufio.NewReader(right)
+			for _, line := range []string{"220 ready", "250 peer", "250 ok", "250 ok"} {
+				fmt.Fprint(right, line+"\r\n")
+				_, _ = reader.ReadString('\n')
+			}
+			fmt.Fprint(right, "354 go\r\n")
+			if final != "" {
+				fmt.Fprint(right, final+"\r\n")
+			}
+		}()
+		res, err := client.Deliver(t.Context(), "mx.example.com:25", "", "a@example.com", []byte(raw))
+		var denial *Reply
+		if final != "" && (!errors.As(err, &denial) || denial.Code != 552 || res.Reply.Status != "5.3.4" || res.Unknown) {
+			t.Fatal(res, err)
+		}
+		if final == "" && (!errors.Is(err, io.ErrClosedPipe) || res.Reply.Code != 354 || res.Unknown) {
+			t.Fatal(res, err)
+		}
+		_ = left.Close()
 	}
 }

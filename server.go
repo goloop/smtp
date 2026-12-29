@@ -6,9 +6,9 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,19 +39,32 @@ func (s Server) Serve(ctx context.Context, ln net.Listener) error {
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, s.MaxConnections)
 	var failure error
+	var delay time.Duration
+	var idle drainer
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if ctx.Err() == nil && temporary(err) {
+				// Out of descriptors or a similar passing condition:
+				// wait and accept again instead of stopping the server.
+				delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+				select {
+				case <-ctx.Done():
+				case <-time.After(delay):
+				}
+				continue
+			}
 			if ctx.Err() == nil {
 				failure = err
 			}
 			break
 		}
+		delay = 0
 		select {
 		case slots <- struct{}{}:
 			wg.Go(func() {
 				defer func() { <-slots }()
-				s.run(sessions, conn)
+				s.run(sessions, conn, &idle)
 			})
 		default:
 			if !s.ImplicitTLS {
@@ -63,8 +76,68 @@ func (s Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 	timer := time.AfterFunc(s.ShutdownTimeout, cancel)
 	defer timer.Stop()
+	idle.close()
 	wg.Wait()
 	return failure
+}
+
+// temporary reports whether a failed accept may succeed when repeated.
+// An expired listener deadline stays expired and is not retried.
+func temporary(err error) bool {
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return false
+	}
+	var passing interface{ Temporary() bool }
+	return errors.As(err, &passing) && passing.Temporary()
+}
+
+// drainer ends sessions that wait for a command once the server stops, so
+// a shutdown does not last until the slowest idle client times out. Sessions
+// in the middle of a command or a message finish it first.
+type drainer struct {
+	mu      sync.Mutex
+	closed  bool
+	waiting map[net.Conn]struct{}
+}
+
+// wait registers conn before it blocks on the next command. It reports
+// false when the server is stopping.
+func (d *drainer) wait(conn net.Conn) bool {
+	if d == nil {
+		return true
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return false
+	}
+	if d.waiting == nil {
+		d.waiting = make(map[net.Conn]struct{})
+	}
+	d.waiting[conn] = struct{}{}
+	return true
+}
+
+// done removes conn after a command arrived and reports whether the
+// server is stopping.
+func (d *drainer) done(conn net.Conn) bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.waiting, conn)
+	return d.closed
+}
+
+func (d *drainer) close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed = true
+	for conn := range d.waiting {
+		_ = conn.SetReadDeadline(time.Unix(1, 0))
+	}
 }
 
 // ServeConn handles and closes a single connection. Cancellation is immediate.
@@ -74,7 +147,7 @@ func (s Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		_ = conn.Close()
 		return err
 	}
-	s.run(ctx, conn)
+	s.run(ctx, conn, nil)
 	return nil
 }
 
@@ -89,7 +162,7 @@ type session struct {
 	since             time.Time
 }
 
-func (s Server) run(ctx context.Context, conn net.Conn) {
+func (s Server) run(ctx context.Context, conn net.Conn, idle *drainer) {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
@@ -114,17 +187,29 @@ func (s Server) run(ctx context.Context, conn net.Conn) {
 		}
 		_ = c.conn.SetDeadline(time.Now().Add(s.Timeout))
 		c.command = "OTHER"
+		c.since = time.Now()
+		if c.rd.Buffered() == 0 && !idle.wait(conn) {
+			c.reply(421, "4.3.2 Service shutting down")
+			return
+		}
 		line, err := readLine(c.rd, 12288)
-		if err != nil {
+		if stopping := idle.done(conn); err != nil {
 			if errors.Is(err, errLine) {
 				c.reply(500, "5.5.2 Invalid command line")
+			} else if stopping && errors.Is(err, os.ErrDeadlineExceeded) {
+				c.reply(421, "4.3.2 Service shutting down")
 			}
 			return
 		}
 		verb, args, _ := strings.Cut(string(line), " ")
 		maxLine := 510
-		if c.SMTPUTF8 && strings.EqualFold(verb, "MAIL") {
-			maxLine += 10
+		if strings.EqualFold(verb, "MAIL") {
+			if c.SMTPUTF8 {
+				maxLine += 10
+			}
+			if c.Submission {
+				maxLine += 500 // the AUTH parameter of RFC 4954
+			}
 		}
 		if len(line) > maxLine && !strings.EqualFold(verb, "AUTH") || len(verb) > 16 || !ascii(verb) {
 			c.reply(500, "5.5.2 Command too long")
@@ -161,7 +246,11 @@ func (c *session) reply(code int, text string) bool {
 	if c.Observe != nil {
 		c.Observe(c.command, code, time.Since(c.since))
 	}
-	_, err := fmt.Fprintf(c.conn, "%d %s\r\n", code, text)
+	sep := " "
+	if strings.Contains(text, "\r\n") {
+		sep = "-" // a prepared multiline reply
+	}
+	_, err := io.WriteString(c.conn, strconv.Itoa(code)+sep+text+"\r\n")
 	return err == nil && code != 421
 }
 
@@ -195,7 +284,7 @@ func (c *session) handle(ctx, life context.Context, args string) bool {
 		if !c.extended {
 			return c.reply(250, c.Hostname)
 		}
-		caps := []string{c.Hostname, "SIZE " + strconv.FormatInt(c.MaxBytes, 10), "8BITMIME", "ENHANCEDSTATUSCODES"}
+		caps := []string{c.Hostname, "PIPELINING", "SIZE " + strconv.FormatInt(c.MaxBytes, 10), "8BITMIME", "ENHANCEDSTATUSCODES"}
 		if c.SMTPUTF8 {
 			caps = append(caps, "SMTPUTF8")
 		}
@@ -205,12 +294,8 @@ func (c *session) handle(ctx, life context.Context, args string) bool {
 		if c.env.TLS && c.Submission && c.env.Identity == "" {
 			caps = append(caps, "AUTH PLAIN")
 		}
-		for _, cap := range caps {
-			if _, err := fmt.Fprintf(c.conn, "250-%s\r\n", cap); err != nil {
-				return false
-			}
-		}
-		return c.reply(250, "HELP")
+		// One write for the whole reply instead of a packet per line.
+		return c.reply(250, strings.Join(caps, "\r\n250-")+"\r\n250 HELP")
 	case "STARTTLS":
 		if args != "" || !c.extended || c.started || c.env.TLS || c.TLSConfig == nil {
 			return c.reply(503, "5.5.1 STARTTLS unavailable")
@@ -263,6 +348,15 @@ func (c *session) handle(ctx, life context.Context, args string) bool {
 				if value != "7BIT" && value != "8BITMIME" {
 					return c.reply(501, "5.5.4 Unsupported body type")
 				}
+			case "AUTH":
+				// RFC 4954 section 5: a server that offers AUTH parses the
+				// parameter. This one trusts no client and discards it.
+				if !c.Submission {
+					return c.reply(555, "5.5.4 Unsupported parameter")
+				}
+				if value == "" {
+					return c.reply(501, "5.5.4 Invalid AUTH parameter")
+				}
 			default:
 				return c.reply(555, "5.5.4 Unsupported parameter")
 			}
@@ -270,7 +364,14 @@ func (c *session) handle(ctx, life context.Context, args string) bool {
 		if !ascii(from) && !seen["SMTPUTF8"] {
 			return c.reply(550, "5.6.7 SMTPUTF8 required for sender")
 		}
-		if len(args) > 505 && !seen["SMTPUTF8"] {
+		limit := 505
+		if seen["SMTPUTF8"] {
+			limit += 10
+		}
+		if seen["AUTH"] {
+			limit += 500
+		}
+		if len(args) > limit {
 			return c.reply(501, "5.5.2 MAIL line too long")
 		}
 		env := c.env
@@ -347,7 +448,14 @@ func parsePath(args, prefix string) (string, string, bool) {
 	if !ok || !strings.HasPrefix(path, "<") || tail != "" && tail[0] != ' ' {
 		return "", "", false
 	}
-	return path[1:], strings.TrimSpace(tail), true
+	path = path[1:]
+	if strings.HasPrefix(path, "@") {
+		// RFC 5321 section 3.3: accept a source route and ignore it.
+		if _, mailbox, found := strings.Cut(path, ":"); found {
+			path = mailbox
+		}
+	}
+	return path, strings.TrimSpace(tail), true
 }
 
 func (c *session) auth(ctx context.Context, args string) bool {

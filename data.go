@@ -2,6 +2,7 @@ package smtp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -34,7 +35,7 @@ func (c *session) data(parent context.Context) bool {
 		line, err := readLine(c.rd, 1001)
 		if err != nil {
 			if errors.Is(err, errLine) {
-				c.reply(554, "5.6.0 Invalid message line")
+				return c.refuse(554, "5.6.0 Invalid message line")
 			}
 			return false
 		}
@@ -45,21 +46,19 @@ func (c *session) data(parent context.Context) bool {
 			line = line[1:]
 		}
 		if len(line) > 998 {
-			c.reply(554, "5.6.0 Line too long")
-			return false
+			return c.refuse(554, "5.6.0 Line too long")
 		}
 		if header {
 			if len(line) == 0 {
 				header = false
-			} else if !ascii(string(line)) {
+			} else if bytes.IndexFunc(line, high) >= 0 {
 				needsUTF8 = true
 				invalid = invalid || !utf8.Valid(line)
 			}
 		}
 		size += int64(len(line) + 2)
 		if size > c.MaxBytes {
-			c.reply(552, "5.3.4 Message too large")
-			return false
+			return c.refuse(552, "5.3.4 Message too large")
 		}
 		if _, err = writer.Write(line); err == nil {
 			_, err = writer.WriteString("\r\n")
@@ -85,4 +84,21 @@ func (c *session) data(parent context.Context) bool {
 		return c.fail(err)
 	}
 	return c.reply(250, "2.0.0 Accepted")
+}
+
+func high(r rune) bool { return r >= utf8.RuneSelf }
+
+// refuse ends a session in the middle of DATA. The peer is usually still
+// sending, and a close with unread input resets the connection before the
+// peer can read the refusal. The server therefore ends its own side and
+// discards a bounded amount of input for a short time. It always returns
+// false.
+func (c *session) refuse(code int, text string) bool {
+	c.reply(code, text)
+	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if half, ok := c.conn.(interface{ CloseWrite() error }); ok {
+		_ = half.CloseWrite()
+	}
+	_, _ = io.CopyN(io.Discard, c.rd, c.MaxBytes)
+	return false
 }

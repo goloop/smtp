@@ -9,6 +9,8 @@
 - **Two listener roles** for unauthenticated transfer and authenticated submission.
 - **TLS** with STARTTLS, implicit TLS and SASL PLAIN inside TLS.
 - **Bounded transactions** with strict line framing and temporary file staging.
+- **Pipelining** on the server, with the whole EHLO reply in a single write.
+- **Graceful shutdown** that ends idle sessions at once and lets active ones finish.
 - **International mail** with optional SMTPUTF8, 8BITMIME and Unicode domain conversion.
 - **Capability checks** stop before MAIL when 8BITMIME or SMTPUTF8 is missing.
 - **Reply observers** for commands, codes and elapsed time in both directions.
@@ -65,6 +67,6 @@ Before submitting a change, run `go test -race ./...`, `go vet ./...` and `gofmt
 
 MIT - [LICENSE](LICENSE).
 
-## Release v1.0.0
+## Release v1.1.0
 
-First release.
+Pipelining, prompt shutdown of idle sessions, refusals that reach a sending peer and the AUTH parameter of MAIL.

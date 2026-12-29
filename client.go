@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -208,7 +209,7 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 		res.Reply = Reply{}
 		return res, ErrSMTPUTF8Required
 	}
-	needEight := !probe && (needUTF8 || bytes.IndexFunc(raw, func(r rune) bool { return r > 127 }) >= 0)
+	needEight := !probe && (needUTF8 || eightBit(raw))
 	if needEight && !eight {
 		res.Stage = "8bitmime"
 		res.Reply = Reply{}
@@ -258,15 +259,15 @@ func (c Client) run(ctx context.Context, address, from, to string, raw []byte, p
 	for line := range bytes.Lines(raw) {
 		if line[0] == '.' {
 			if err = bw.WriteByte('.'); err != nil {
-				return res, err
+				return res, w.refused(err)
 			}
 		}
 		if _, err = bw.Write(line); err != nil {
-			return res, err
+			return res, w.refused(err)
 		}
 	}
 	if err = bw.Flush(); err != nil {
-		return res, err
+		return res, w.refused(err)
 	}
 	if c.BeforeCommit != nil {
 		if err = c.BeforeCommit(ctx); err != nil {
@@ -304,6 +305,25 @@ func (w *wire) request(stage, command string, want ...int) error {
 			return err
 		}
 	}
+	return w.read(stage, want)
+}
+
+// refused runs after a failed write of the message body. A peer that
+// refuses a message early, for example for its size, replies and closes
+// while the client is still sending. The reply, when it can still be read,
+// is a better answer than the write error.
+func (w *wire) refused(cause error) error {
+	last := w.res.Reply
+	_ = w.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var reply *Reply
+	if err := w.read("data", nil); errors.As(err, &reply) {
+		return err
+	}
+	w.res.Reply = last
+	return cause
+}
+
+func (w *wire) read(stage string, want []int) error {
 	if stage == "ehlo" {
 		w.caps = map[string]string{}
 	}
@@ -348,4 +368,20 @@ func (w *wire) request(stage, command string, want ...int) error {
 		return bad
 	}
 	return bad
+}
+
+// eightBit reports whether raw has an octet outside ASCII.
+func eightBit(raw []byte) bool {
+	for len(raw) >= 8 {
+		if binary.LittleEndian.Uint64(raw)&0x8080808080808080 != 0 {
+			return true
+		}
+		raw = raw[8:]
+	}
+	for _, b := range raw {
+		if b >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
 }
