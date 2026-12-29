@@ -549,6 +549,11 @@ func TestMailParameters(t *testing.T) {
 		{"", 220}, {"EHLO client.example.org", 250}, {"AUTH PLAIN AGEAb2s=", 235},
 		{"MAIL FROM:<x@example.org> AUTH=", 501},
 		{"MAIL FROM:<x@example.org> AUTH=<> AUTH=<>", 501},
+		{"MAIL FROM:<x@example.org> AUTH=u+GG@example.org", 501},
+		{"MAIL FROM:<x@example.org> AUTH=u=v@example.org", 501},
+		{"MAIL FROM:<x@example.org> AUTH=<>", 250}, {"RSET", 250},
+		{"MAIL FROM:<x@example.org> auth=User+2Bx+40Example.org body=8bitmime", 250}, {"RSET", 250},
+		{"MAIL FROM:<x@example.org> AUTH=u+3dv@example.org", 250}, {"RSET", 250},
 		{"MAIL FROM:<x@example.org> SIZE=10 AUTH=" + strings.Repeat("x", 480) + "+40example.org", 250},
 		{"QUIT", 221},
 	} {
@@ -637,5 +642,18 @@ func TestEarlyRefusal(t *testing.T) {
 			t.Fatal(res, err)
 		}
 		_ = left.Close()
+	}
+}
+
+func TestAuthParameterSyntax(t *testing.T) {
+	for value, want := range map[string]bool{
+		"<>": true, "u@example.org": true, "User+2Bx+40Example.org": true, "u+3dv@example.org": true,
+		"": false, "u+GG@example.org": false, "u=v@example.org": false, "user@example.org+4": false,
+		"user+": false, "user+20name@example.org": false, "example.org": false, "@example.org": false,
+		"user@": false, "u\x7f@example.org": false, "u+00@example.org": false, "u\u00e9@example.org": false,
+	} {
+		if got := validAuthParam(value); got != want {
+			t.Errorf("%q: %v, want %v", value, got, want)
+		}
 	}
 }
